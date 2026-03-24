@@ -35,4 +35,9 @@ export default defineConfig({
     minify: 'esbuild',
     sourcemap: false,
   },
+  test: {
+    globals: true,
+    environment: 'jsdom',
+    setupFiles: [],
+  },
 })
