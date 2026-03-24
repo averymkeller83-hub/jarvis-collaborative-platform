@@ -10,6 +10,14 @@
 import { ObsidianSync } from './obsidian-sync';
 import { saveExchange, extractAndSaveMemories } from './conversation-memory';
 import { getRelevantMemories } from './memory-retrieval';
+import {
+  getMaestroSessions,
+  getMaestroSettings,
+  getMaestroSessionHistory,
+  getMaestroStats,
+  discoverMaestroWebServer,
+  proxyToMaestro,
+} from './maestro-connector';
 
 const PORT = 18790;
 const CLAUDE_BIN = process.env.CLAUDE_BIN || `${process.env.HOME}/.local/bin/claude`;
@@ -47,7 +55,7 @@ function wsSend(data: string) {
 }
 
 interface IncomingMessage {
-  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy';
+  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy' | 'research.deploy';
   conversationId: string;
   message: string;
   authToken?: string;
@@ -57,6 +65,9 @@ interface IncomingMessage {
   rufloEnabled?: boolean;
   topology?: string;
   maxAgents?: number;
+  researchId?: string;
+  researchContent?: string;
+  researchTitle?: string;
 }
 
 // ─── Persistence ─────────────────────────────────────────────────────
@@ -844,7 +855,339 @@ async function handleSwarmInitAll(projects: Array<{ id: string; name: string; de
   console.log('[Swarm] All project swarms launched');
 }
 
-// ─── Handle Deploy ───────────────────────────────────────────────────
+// ─── Handle Research Deploy (Research → Project → Agent Team) ────────
+
+interface TeamRole {
+  name: string;
+  system_prompt: string;
+  initial_task: string;
+}
+
+async function handleResearchDeploy(
+  researchId?: string,
+  researchContent?: string,
+  researchTitle?: string,
+  authToken?: string,
+) {
+  console.log(`[ResearchDeploy] Starting deploy for research=${researchId || 'inline'}`);
+  const token = authToken || process.env.JARVIS_AUTH_TOKEN || await getAutoLoginToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  // ── Step 1: Fetch research session ──
+  wsSend(JSON.stringify({ type: 'deploy_started', step: 1, message: 'Fetching research session...' }));
+
+  let title = researchTitle || 'Untitled Project';
+  let content = researchContent || '';
+  let summary = '';
+  const fetchedResearchId = researchId;
+
+  if (researchId) {
+    try {
+      const res = await fetch(`${WORKER_API_BASE}/research/${researchId}`, { headers });
+      if (!res.ok) {
+        wsSend(JSON.stringify({ type: 'deploy_error', step: 1, message: `Failed to fetch research: ${res.status}` }));
+        return;
+      }
+      const data = await res.json() as { title?: string; content?: string; summary?: string };
+      title = data.title || title;
+      content = data.content || content;
+      summary = data.summary || '';
+    } catch (err) {
+      wsSend(JSON.stringify({ type: 'deploy_error', step: 1, message: `Error fetching research: ${err}` }));
+      return;
+    }
+  }
+
+  if (!content && !summary) {
+    wsSend(JSON.stringify({ type: 'deploy_error', step: 1, message: 'No research content to deploy' }));
+    return;
+  }
+
+  await logActivity({
+    activity_type: 'deploy',
+    title: `Deploy started: ${title}`,
+    severity: 'info',
+    description: `Research deploy initiated for "${title}"`,
+    actor_type: 'system',
+    actor_name: 'Bridge',
+    metadata: { research_id: fetchedResearchId },
+  }, token || undefined);
+
+  wsSend(JSON.stringify({ type: 'deploy_started', step: 1, message: `Research fetched: "${title}"`, done: true }));
+
+  // ── Step 2: Create project ──
+  wsSend(JSON.stringify({ type: 'deploy_started', step: 2, message: 'Creating project...' }));
+
+  let projectId: string;
+  try {
+    const res = await fetch(`${WORKER_API_BASE}/projects`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: title,
+        path: `~/projects/${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}`,
+        description: summary || content.slice(0, 500),
+        teams_enabled: 1,
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      wsSend(JSON.stringify({ type: 'deploy_error', step: 2, message: `Failed to create project: ${errText}` }));
+      return;
+    }
+    const project = await res.json() as { id: string };
+    projectId = project.id;
+  } catch (err) {
+    wsSend(JSON.stringify({ type: 'deploy_error', step: 2, message: `Error creating project: ${err}` }));
+    return;
+  }
+
+  await logActivity({
+    activity_type: 'deploy',
+    title: `Project created: ${title}`,
+    severity: 'info',
+    description: `Project ${projectId} created from research`,
+    actor_type: 'system',
+    actor_name: 'Bridge',
+    project_id: projectId,
+    metadata: { research_id: fetchedResearchId },
+  }, token || undefined);
+
+  wsSend(JSON.stringify({ type: 'deploy_team_planned', step: 2, message: `Project created: ${projectId}`, done: true, projectId }));
+
+  // ── Step 3: Generate team plan via Claude CLI ──
+  wsSend(JSON.stringify({ type: 'deploy_team_planned', step: 3, message: 'Planning agent team...' }));
+
+  let teamRoles: TeamRole[] = [];
+  const researchSnippet = content.slice(0, 4000) || summary;
+  const teamPrompt = `Based on this research, define 3-5 agent roles needed to build this project. For each role, provide: name, system_prompt, and initial_task. Respond ONLY with valid JSON — no markdown, no explanation.
+
+Research title: ${title}
+Research content:
+${researchSnippet}
+
+Respond as a JSON array:
+[{"name": "...", "system_prompt": "...", "initial_task": "..."}]`;
+
+  try {
+    const proc = Bun.spawn([CLAUDE_BIN, '-p', teamPrompt, '--output-format', 'text'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: cleanEnv,
+    });
+    const stdout = await new Response(proc.stdout).text();
+    await new Response(proc.stderr).text();
+    const exitCode = await proc.exited;
+
+    if (exitCode !== 0) {
+      console.error('[ResearchDeploy] Claude CLI failed, using fallback team plan');
+    }
+
+    // Try to parse JSON from output — handle possible markdown wrapping
+    const jsonMatch = stdout.match(/\[[\s\S]*\]/);
+    if (jsonMatch) {
+      teamRoles = JSON.parse(jsonMatch[0]) as TeamRole[];
+    }
+  } catch (err) {
+    console.error('[ResearchDeploy] Claude CLI error, using fallback:', err);
+  }
+
+  // Fallback: if Claude didn't produce valid roles, use defaults
+  if (!teamRoles.length) {
+    teamRoles = [
+      { name: 'Architect', system_prompt: `You are the project architect for "${title}". Design the system architecture and make key technical decisions.`, initial_task: `Review the research and design the system architecture for: ${title}` },
+      { name: 'Lead Developer', system_prompt: `You are the lead developer for "${title}". Implement the core functionality.`, initial_task: `Start implementing the core features based on the architecture plan for: ${title}` },
+      { name: 'Tester', system_prompt: `You are the QA engineer for "${title}". Write and run tests to ensure quality.`, initial_task: `Plan the testing strategy and write initial test cases for: ${title}` },
+    ];
+  }
+
+  await logActivity({
+    activity_type: 'deploy',
+    title: `Team planned: ${teamRoles.length} roles`,
+    severity: 'info',
+    description: `Roles: ${teamRoles.map(r => r.name).join(', ')}`,
+    actor_type: 'system',
+    actor_name: 'Bridge',
+    project_id: projectId,
+    metadata: { roles: teamRoles.map(r => r.name), research_id: fetchedResearchId },
+  }, token || undefined);
+
+  wsSend(JSON.stringify({
+    type: 'deploy_team_planned',
+    step: 3,
+    message: `Team planned: ${teamRoles.map(r => r.name).join(', ')}`,
+    done: true,
+    roles: teamRoles.map(r => r.name),
+  }));
+
+  // ── Step 4: Spawn agents ──
+  wsSend(JSON.stringify({ type: 'deploy_agents_spawned', step: 4, message: 'Spawning agents...' }));
+
+  const spawnedAgentIds: string[] = [];
+  for (const role of teamRoles) {
+    try {
+      const res = await fetch(`${WORKER_API_BASE}/agents`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          project_id: projectId,
+          name: role.name,
+          task: role.initial_task,
+          system_prompt: role.system_prompt,
+          skills: ['deploy-team', role.name.toLowerCase().replace(/\s+/g, '-')],
+        }),
+      });
+      if (res.ok) {
+        const agent = await res.json() as { id: string };
+        spawnedAgentIds.push(agent.id);
+        wsSend(JSON.stringify({ type: 'deploy_agents_spawned', step: 4, message: `Spawned: ${role.name} (${agent.id})` }));
+      } else {
+        console.error(`[ResearchDeploy] Failed to spawn agent ${role.name}: ${res.status}`);
+      }
+    } catch (err) {
+      console.error(`[ResearchDeploy] Error spawning agent ${role.name}:`, err);
+    }
+  }
+
+  await logActivity({
+    activity_type: 'deploy',
+    title: `Agents spawned: ${spawnedAgentIds.length}/${teamRoles.length}`,
+    severity: spawnedAgentIds.length === teamRoles.length ? 'success' : 'warning',
+    description: `Spawned ${spawnedAgentIds.length} of ${teamRoles.length} agents for project ${projectId}`,
+    actor_type: 'system',
+    actor_name: 'Bridge',
+    project_id: projectId,
+    metadata: { agent_ids: spawnedAgentIds, research_id: fetchedResearchId },
+  }, token || undefined);
+
+  wsSend(JSON.stringify({
+    type: 'deploy_agents_spawned',
+    step: 4,
+    message: `${spawnedAgentIds.length} agents spawned`,
+    done: true,
+    agentIds: spawnedAgentIds,
+  }));
+
+  // ── Step 5: Initialize RuFlow swarm (or fallback) ──
+  wsSend(JSON.stringify({ type: 'deploy_swarm_started', step: 5, message: 'Initializing swarm...' }));
+
+  let swarmSessionId: string | null = null;
+  const topology = 'star';
+  const maxAgents = teamRoles.length;
+
+  try {
+    swarmSessionId = await createSwarmSession(topology, maxAgents, token || undefined);
+    const taskDescription = `Deploy project: ${title}\n\nResearch summary: ${summary || content.slice(0, 500)}`;
+
+    const proc = Bun.spawn([
+      RUFLO_BIN, 'swarm', 'init',
+      '--topology', topology,
+      '--max-agents', String(maxAgents),
+      '--v3-mode',
+      '--task', taskDescription,
+    ], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...cleanEnv, CLAUDE_FLOW_MODE: 'v3', CLAUDE_FLOW_HOOKS_ENABLED: 'true' },
+      cwd: PROJECT_ROOT,
+    });
+
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (line.trim()) {
+            wsSend(JSON.stringify({ type: 'deploy_swarm_started', step: 5, message: line, stream: true }));
+          }
+        }
+      }
+    } catch {}
+    if (buffer.trim()) {
+      wsSend(JSON.stringify({ type: 'deploy_swarm_started', step: 5, message: buffer, stream: true }));
+    }
+
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) {
+      console.warn(`[ResearchDeploy] RuFlow swarm exited with code ${exitCode}, continuing with direct agents`);
+    }
+  } catch (err) {
+    console.warn('[ResearchDeploy] RuFlow swarm init failed, continuing with direct agents:', err);
+  }
+
+  await logActivity({
+    activity_type: 'deploy',
+    title: 'Swarm initialized',
+    severity: 'info',
+    description: `Swarm session ${swarmSessionId || 'fallback'} for project ${projectId}`,
+    actor_type: 'system',
+    actor_name: 'Bridge',
+    project_id: projectId,
+    metadata: { swarm_session_id: swarmSessionId, research_id: fetchedResearchId },
+  }, token || undefined);
+
+  wsSend(JSON.stringify({ type: 'deploy_swarm_started', step: 5, message: 'Swarm initialized', done: true, swarmSessionId }));
+
+  // ── Step 6: Update statuses ──
+  try {
+    // Update project status to "active"
+    await fetch(`${WORKER_API_BASE}/projects/${projectId}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'active' }),
+    });
+
+    // Update research session to "deployed" with project reference
+    if (fetchedResearchId) {
+      await fetch(`${WORKER_API_BASE}/research/${fetchedResearchId}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ status: 'deployed', deployed_project_id: projectId }),
+      });
+    }
+  } catch (err) {
+    console.error('[ResearchDeploy] Failed to update statuses:', err);
+  }
+
+  // ── Step 7: Final activity log ──
+  await logActivity({
+    activity_type: 'deploy',
+    title: `Deploy complete: ${title}`,
+    severity: 'success',
+    description: `Project ${projectId} deployed with ${spawnedAgentIds.length} agents from research ${fetchedResearchId || 'inline'}`,
+    actor_type: 'system',
+    actor_name: 'Bridge',
+    project_id: projectId,
+    metadata: {
+      research_id: fetchedResearchId,
+      agent_ids: spawnedAgentIds,
+      swarm_session_id: swarmSessionId,
+      agent_count: spawnedAgentIds.length,
+    },
+  }, token || undefined);
+
+  wsSend(JSON.stringify({
+    type: 'deploy_complete',
+    step: 6,
+    message: 'Deploy complete!',
+    done: true,
+    projectId,
+    agentIds: spawnedAgentIds,
+    swarmSessionId,
+    researchId: fetchedResearchId,
+  }));
+
+  console.log(`[ResearchDeploy] Complete — project=${projectId}, agents=${spawnedAgentIds.length}`);
+}
+
+// ─── Handle Deploy (Infrastructure) ─────────────────────────────────
 
 const PROJECT_ROOT = `${process.env.HOME}/Desktop/projects/jarvis-control-center`;
 
@@ -1326,13 +1669,136 @@ async function handleChatMessage(msg: IncomingMessage) {
   console.log(`[bridge] Response complete for ${conversationId} (${fullText.length} chars)`);
 }
 
+// ─── Maestro HTTP Routes ─────────────────────────────────────────────
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+  });
+}
+
+async function handleMaestroRequest(req: Request): Promise<Response | null> {
+  const url = new URL(req.url);
+  const path = url.pathname;
+
+  // CORS preflight
+  if (req.method === 'OPTIONS' && path.startsWith('/maestro/')) {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  if (!path.startsWith('/maestro/')) return null;
+
+  try {
+    // GET /maestro/status
+    if (path === '/maestro/status' && req.method === 'GET') {
+      const [sessions, settings, webServer] = await Promise.all([
+        getMaestroSessions(),
+        getMaestroSettings(),
+        discoverMaestroWebServer(),
+      ]);
+      return jsonResponse({
+        running: webServer !== null,
+        webServerUrl: webServer?.url || null,
+        sessionCount: sessions.length,
+        settings,
+      });
+    }
+
+    // GET /maestro/sessions
+    if (path === '/maestro/sessions' && req.method === 'GET') {
+      const sessions = await getMaestroSessions();
+      return jsonResponse({ sessions, count: sessions.length });
+    }
+
+    // GET /maestro/settings
+    if (path === '/maestro/settings' && req.method === 'GET') {
+      const settings = await getMaestroSettings();
+      return jsonResponse(settings || {});
+    }
+
+    // GET /maestro/stats
+    if (path === '/maestro/stats' && req.method === 'GET') {
+      const stats = getMaestroStats();
+      return jsonResponse(stats);
+    }
+
+    // Routes with session ID: /maestro/session/:id/*
+    const sessionMatch = path.match(/^\/maestro\/session\/([^/]+)(\/.*)?$/);
+    if (sessionMatch) {
+      const sessionId = sessionMatch[1];
+      const subPath = sessionMatch[2] || '';
+
+      // GET /maestro/session/:id — proxy to Maestro web server for full detail
+      if (!subPath && req.method === 'GET') {
+        const detail = await proxyToMaestro(`/api/session/${sessionId}`);
+        if (!detail) {
+          return jsonResponse({ error: 'Maestro web server unavailable or session not found' }, 503);
+        }
+        return jsonResponse(detail);
+      }
+
+      // GET /maestro/session/:id/history
+      if (subPath === '/history' && req.method === 'GET') {
+        const history = await getMaestroSessionHistory(sessionId);
+        return jsonResponse({ entries: history, count: history.length });
+      }
+
+      // POST /maestro/session/:id/send
+      if (subPath === '/send' && req.method === 'POST') {
+        const body = await req.json() as { command?: string };
+        if (!body.command) {
+          return jsonResponse({ error: 'command is required' }, 400);
+        }
+        const result = await proxyToMaestro(`/api/session/${sessionId}/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: body.command }),
+        });
+        if (!result) {
+          return jsonResponse({ error: 'Maestro web server unavailable' }, 503);
+        }
+        return jsonResponse(result);
+      }
+
+      // POST /maestro/session/:id/interrupt
+      if (subPath === '/interrupt' && req.method === 'POST') {
+        const result = await proxyToMaestro(`/api/session/${sessionId}/interrupt`, {
+          method: 'POST',
+        });
+        if (!result) {
+          return jsonResponse({ error: 'Maestro web server unavailable' }, 503);
+        }
+        return jsonResponse(result);
+      }
+    }
+
+    return jsonResponse({ error: 'Not found' }, 404);
+  } catch (err) {
+    console.error('[Maestro] Route error:', err);
+    return jsonResponse({ error: String(err) }, 500);
+  }
+}
+
 // ─── Bun WebSocket Server ────────────────────────────────────────────
 
 console.log(`[bridge] Claude bridge starting on ws://127.0.0.1:${PORT}`);
+console.log(`[bridge] Maestro HTTP routes available at http://127.0.0.1:${PORT}/maestro/*`);
 
 Bun.serve({
   port: PORT,
-  fetch(req, server) {
+  async fetch(req, server) {
+    // Try Maestro HTTP routes first
+    const maestroResponse = await handleMaestroRequest(req);
+    if (maestroResponse) return maestroResponse;
+
+    // WebSocket upgrade
     if (server.upgrade(req)) return;
     return new Response('Jarvis Claude Bridge — connect via WebSocket', { status: 200 });
   },
@@ -1384,6 +1850,12 @@ Bun.serve({
           await handleDeploy();
         } catch (err) {
           wsSend(JSON.stringify({ type: 'deploy.done', success: false, error: String(err) }));
+        }
+      } else if (msg.type === 'research.deploy') {
+        try {
+          await handleResearchDeploy(msg.researchId, msg.researchContent, msg.researchTitle, msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'deploy_error', step: 0, message: String(err) }));
         }
       } else if (msg.type === 'chat.send' || msg.type === 'chat.resume') {
         if (!msg.conversationId || !msg.message) {
