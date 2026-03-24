@@ -5,14 +5,16 @@ import { motion } from 'framer-motion';
 import {
   FolderKanban, Bot, Activity as ActivityIcon, CheckCircle,
   MessageSquare, Shield, FolderPlus, TrendingUp, TrendingDown,
-  User, Info, CheckCircle2, AlertTriangle, XCircle, ArrowRight,
+  User, Info, CheckCircle2, AlertTriangle, XCircle, ArrowRight, Zap, Network, Wallet,
+  Rocket, Loader2, X,
 } from 'lucide-react';
 import { GlassPanel, GlassCard, GlassButton, StatusIndicator } from '@/components/common';
 import { Header } from '@/components/layout';
-import { getProjects, getAgents, getRecentActivities, getSystemStatus, getTelegramMessages } from '@/lib/api';
-import type { TelegramMessage } from '@/lib/api';
+import { getProjects, getAgents, getAgentsSummary, getRecentActivities, getSystemStatus, getTelegramMessages, getUsageTotals, getUsageByAgent, getKimiBalance } from '@/lib/api';
+import type { TelegramMessage, TokenUsageSummary } from '@/lib/api';
 import { formatRelativeTime, getStatusColor } from '@/lib/utils';
 import type { Agent, Activity as ActivityType } from '@/types';
+import { useClaudeBridge } from '@/lib/use-claude-bridge';
 
 // Animation variants
 const container = {
@@ -82,7 +84,7 @@ function StatCard({
   title, value, icon: Icon, color, trend, change, sparklineData,
 }: {
   title: string;
-  value: number;
+  value: number | string;
   icon: ElementType;
   color: string;
   trend?: string;
@@ -121,22 +123,25 @@ function StatCard({
 // Agent row with progress bar
 function AgentStatusItem({ agent }: { agent: Agent }) {
   const progress = agent.total_tasks > 0 ? (agent.completed_tasks / agent.total_tasks) * 100 : 0;
+  const displayStatus = agent.effective_status || agent.status;
 
   return (
     <div className="flex items-center gap-3 p-3 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] transition-colors">
-      <StatusIndicator status={agent.status} pulse={agent.status === 'working'} />
+      <StatusIndicator status={displayStatus} pulse={displayStatus === 'working'} />
       <div className="flex-1 min-w-0">
         <div className="flex items-center justify-between">
           <p className="text-sm font-medium text-white truncate">{agent.name}</p>
-          <span className="text-xs text-white/40">{formatRelativeTime(agent.spawned_at)}</span>
+          <span className="text-xs text-white/40">{formatRelativeTime(agent.last_heartbeat_at || agent.spawned_at)}</span>
         </div>
-        <p className="text-xs text-white/50 truncate">{agent.current_task || 'No active task'}</p>
+        <p className="text-xs text-white/50 truncate">
+          {displayStatus === 'stale' ? 'No heartbeat — possibly disconnected' : (agent.current_task || 'No active task')}
+        </p>
         {agent.total_tasks > 0 && (
           <div className="mt-1.5 flex items-center gap-2">
             <div className="flex-1 h-1 rounded-full bg-white/[0.08] overflow-hidden">
               <div
                 className="h-full rounded-full transition-all duration-500"
-                style={{ width: `${progress}%`, backgroundColor: getStatusColor(agent.status) }}
+                style={{ width: `${progress}%`, backgroundColor: getStatusColor(displayStatus) }}
               />
             </div>
             <span className="text-[10px] text-white/40">{agent.completed_tasks}/{agent.total_tasks}</span>
@@ -190,6 +195,16 @@ function groupActivitiesByTime(activities: ActivityType[]) {
   return groups.filter((g) => g.items.length > 0);
 }
 
+function formatTokenCount(n: number): string {
+  return n.toLocaleString();
+}
+
+function formatTokensCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
 function formatUptime(seconds: number): string {
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
@@ -201,6 +216,7 @@ function formatUptime(seconds: number): string {
 
 export function Dashboard() {
   const navigate = useNavigate();
+  const bridge = useClaudeBridge();
 
   const { data: projects = [] } = useQuery({
     queryKey: ['projects'],
@@ -211,6 +227,12 @@ export function Dashboard() {
   const { data: agents = [] } = useQuery({
     queryKey: ['agents'],
     queryFn: () => getAgents(),
+    refetchInterval: 5000,
+  });
+
+  const { data: agentSummary } = useQuery({
+    queryKey: ['agents-summary'],
+    queryFn: getAgentsSummary,
     refetchInterval: 5000,
   });
 
@@ -232,19 +254,43 @@ export function Dashboard() {
     refetchInterval: 15000,
   });
 
-  const activeAgents = agents.filter((a) => a.status === 'working').length;
-  const blockedAgents = agents.filter((a) => a.status === 'blocked').length;
-  const completedTasks = agents.reduce((acc, a) => acc + a.completed_tasks, 0);
+  const { data: usageTotals } = useQuery({
+    queryKey: ['usage-totals'],
+    queryFn: () => getUsageTotals(1),
+    refetchInterval: 30000,
+  });
 
-  // Generate simple sparkline data from current values (simulate trend)
-  const agentSparkline = [0, 1, activeAgents > 0 ? activeAgents - 1 : 0, activeAgents, activeAgents, activeAgents > 0 ? activeAgents + 1 : 0, activeAgents];
-  const activitySparkline = [2, 4, activities.length > 3 ? 3 : 1, activities.length > 5 ? 5 : 2, activities.length, activities.length, activities.length];
+  const { data: usageByAgent = [] } = useQuery({
+    queryKey: ['usage-by-agent'],
+    queryFn: getUsageByAgent,
+    refetchInterval: 30000,
+  });
+
+  const { data: kimiBalance } = useQuery({
+    queryKey: ['kimi-balance'],
+    queryFn: getKimiBalance,
+    refetchInterval: 60000,
+    retry: false,
+  });
+
+  const activeAgents = agentSummary?.working ?? agents.filter((a) => (a.effective_status || a.status) === 'working').length;
+  const staleAgents = agentSummary?.stale ?? 0;
+  const errorAgents = agentSummary?.error ?? 0;
+  const totalAgents = agentSummary?.total ?? agents.length;
+  const completedTasks = agents.reduce((acc, a) => acc + a.completed_tasks, 0);
 
   const quickActions = [
     { label: 'New Chat', icon: MessageSquare, color: '#007AFF', action: () => navigate('/chat') },
     { label: 'Spawn Agent', icon: Bot, color: '#30D158', action: () => navigate('/agents') },
     { label: 'Approvals', icon: Shield, color: '#FF9F0A', action: () => navigate('/activity'), badge: systemStatus?.pending_approvals },
     { label: 'New Project', icon: FolderPlus, color: '#BF5AF2', action: () => navigate('/projects') },
+    { label: 'Swarm Control', icon: Network, color: '#5E5CE6', action: () => navigate('/swarm') },
+    ...(bridge.isAvailable ? [{
+      label: bridge.deploying ? 'Deploying...' : 'Deploy',
+      icon: bridge.deploying ? Loader2 : Rocket,
+      color: '#FF6B6B',
+      action: () => { if (!bridge.deploying) bridge.startDeploy(); },
+    }] : []),
   ];
 
   const activityGroups = groupActivitiesByTime(activities);
@@ -267,7 +313,7 @@ export function Dashboard() {
           </motion.div>
 
           {/* Stats Row */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className={`grid grid-cols-1 md:grid-cols-2 ${kimiBalance ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-4`}>
             <StatCard
               title="Total Projects"
               value={projects.length}
@@ -277,19 +323,17 @@ export function Dashboard() {
             />
             <StatCard
               title="Active Agents"
-              value={activeAgents}
+              value={`${activeAgents}/${totalAgents}`}
               icon={Bot}
               color="#30D158"
-              trend={blockedAgents > 0 ? `${blockedAgents} blocked` : 'All running smoothly'}
-              sparklineData={agentSparkline}
+              trend={staleAgents > 0 ? `${staleAgents} stale` : errorAgents > 0 ? `${errorAgents} errored` : 'All running smoothly'}
             />
             <StatCard
               title="Recent Activities"
               value={activities.length}
               icon={ActivityIcon}
               color="#FF9F0A"
-              trend="Last hour"
-              sparklineData={activitySparkline}
+              trend={activities.length > 0 ? 'Last hour' : 'No data yet'}
             />
             <StatCard
               title="Completed Tasks"
@@ -298,10 +342,50 @@ export function Dashboard() {
               color="#BF5AF2"
               trend="Total across all agents"
             />
+            <StatCard
+              title="Total Tokens (24h)"
+              value={usageTotals ? formatTokenCount(usageTotals.total_tokens) : '0'}
+              icon={Zap}
+              color="#FFD60A"
+              trend="tokens"
+            />
+            {kimiBalance && (
+              <StatCard
+                title="Kimi Balance"
+                value={`$${kimiBalance.available_balance.toFixed(2)}`}
+                icon={Wallet}
+                color="#FF6B6B"
+                trend="available balance"
+              />
+            )}
+            {bridge.isAvailable && (
+              <motion.div variants={item} className="cursor-pointer" onClick={() => navigate('/swarm')}>
+                <GlassCard className="p-5 hover:bg-white/[0.06] transition-colors">
+                  <div className="flex items-start justify-between">
+                    <div className="flex-1">
+                      <p className="text-sm text-white/50 mb-1">Swarm Status</p>
+                      <div className="flex items-baseline gap-2">
+                        <p className="text-3xl font-bold text-white">
+                          {(bridge.swarmStatus as any)?.active ? 'Active' : 'Inactive'}
+                        </p>
+                      </div>
+                      <p className="text-xs text-white/40 mt-1">
+                        {(bridge.swarmStatus as any)?.active
+                          ? `${(bridge.swarmStatus as any)?.agents?.length || 0} agents`
+                          : 'No swarm running'}
+                      </p>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-indigo-500/20">
+                      <Network className="w-5 h-5 text-indigo-400" />
+                    </div>
+                  </div>
+                </GlassCard>
+              </motion.div>
+            )}
           </div>
 
           {/* Quick Actions */}
-          <motion.div variants={item} className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <motion.div variants={item} className="grid grid-cols-2 md:grid-cols-5 gap-3">
             {quickActions.map((qa) => (
               <GlassCard key={qa.label} hover clickable onClick={qa.action} className="!p-4">
                 <div className="flex items-center gap-3">
@@ -317,6 +401,53 @@ export function Dashboard() {
                 </div>
               </GlassCard>
             ))}
+          </motion.div>
+
+          {/* API Usage */}
+          <motion.div variants={item}>
+            <GlassPanel padding="none">
+              <div className="p-4 border-b border-white/[0.06]">
+                <h2 className="text-lg font-semibold text-white">API Usage</h2>
+              </div>
+              <div className="p-4">
+                {usageByAgent.length === 0 ? (
+                  <p className="text-center text-white/50 py-6">No usage data yet</p>
+                ) : (
+                  <div className="space-y-3">
+                    {[...usageByAgent]
+                      .sort((a: TokenUsageSummary, b: TokenUsageSummary) => b.total_tokens - a.total_tokens)
+                      .map((agent: TokenUsageSummary) => {
+                        const maxTokens = Math.max(...usageByAgent.map((a: TokenUsageSummary) => a.total_tokens), 1);
+                        const pct = (agent.total_tokens / maxTokens) * 100;
+                        return (
+                          <div key={agent.agent_id} className="p-3 rounded-lg bg-white/[0.04]">
+                            <div className="flex items-center justify-between mb-1.5">
+                              <div className="flex items-center gap-2">
+                                <Zap className="w-3.5 h-3.5 text-yellow-400" />
+                                <span className="text-sm font-medium text-white">{agent.agent_name}</span>
+                              </div>
+                              <div className="flex items-center gap-3 text-xs text-white/50">
+                                <span>{formatTokenCount(agent.total_tokens)} tokens</span>
+                                <span className="text-white/30">|</span>
+                                <span>In: {formatTokensCompact(agent.total_input)}</span>
+                                <span>Out: {formatTokensCompact(agent.total_output)}</span>
+                                <span className="text-white/30">|</span>
+                                <span>{formatRelativeTime(agent.last_used)}</span>
+                              </div>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-yellow-400/60 transition-all duration-500"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+            </GlassPanel>
           </motion.div>
 
           {/* Main Content Grid */}
@@ -453,6 +584,37 @@ export function Dashboard() {
           )}
         </motion.div>
       </div>
+
+      {/* Deploy Log Overlay */}
+      {bridge.deployLogs.length > 0 && (
+        <div className="fixed bottom-4 right-4 w-96 max-h-64 z-50">
+          <GlassPanel padding="none" className="border border-white/[0.12] shadow-2xl">
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/[0.08]">
+              <div className="flex items-center gap-2">
+                {bridge.deploying ? (
+                  <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin" />
+                ) : (
+                  <Rocket className="w-3.5 h-3.5 text-green-400" />
+                )}
+                <span className="text-sm font-medium text-white">
+                  {bridge.deploying ? 'Deploying...' : 'Deploy Complete'}
+                </span>
+              </div>
+              <button
+                onClick={bridge.clearDeployLogs}
+                className="p-1 text-white/30 hover:text-white/70 hover:bg-white/[0.08] rounded transition-all"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="max-h-48 overflow-y-auto p-3">
+              {bridge.deployLogs.map((log, i) => (
+                <p key={i} className="text-xs font-mono text-white/70 leading-relaxed">{log}</p>
+              ))}
+            </div>
+          </GlassPanel>
+        </div>
+      )}
     </div>
   );
 }

@@ -36,13 +36,14 @@ export function formatRelativeTime(date: Date | string): string {
 
 export function getStatusColor(status: string): string {
   const colors: Record<string, string> = {
-    idle: '#8E8E93',
+    idle: '#FFD60A',
     working: '#30D158',
     blocked: '#FF453A',
     complete: '#007AFF',
     spawning: '#FF9F0A',
     error: '#FF453A',
     terminated: '#8E8E93',
+    stale: '#8E8E93',
     active: '#30D158',
     pending: '#FF9F0A',
   };
@@ -57,6 +58,7 @@ export function getStatusGlow(status: string): string {
     complete: 'rgba(0, 122, 255, 0.4)',
     spawning: 'rgba(255, 159, 10, 0.4)',
     error: 'rgba(255, 69, 58, 0.4)',
+    stale: 'rgba(142, 142, 147, 0.3)',
     active: 'rgba(48, 209, 88, 0.4)',
     pending: 'rgba(255, 159, 10, 0.4)',
   };

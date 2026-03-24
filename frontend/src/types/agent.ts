@@ -17,6 +17,8 @@ export interface Agent {
   cpu_usage: number;
   system_prompt: string;
   skills: string[];
+  is_stale?: boolean;
+  effective_status?: string;
 }
 
 export type AgentStatus =
@@ -26,12 +28,13 @@ export type AgentStatus =
   | 'blocked'
   | 'complete'
   | 'error'
-  | 'terminated';
+  | 'terminated'
+  | 'stale';
 
 export interface AgentSummary {
   total: number;
-  idle: number;
   working: number;
-  blocked: number;
-  complete: number;
+  idle: number;
+  stale: number;
+  error: number;
 }

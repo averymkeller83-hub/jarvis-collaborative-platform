@@ -108,6 +108,10 @@ export async function getAgent(id: string): Promise<Agent | null> {
   return request(`/agents/${id}`);
 }
 
+export async function getAgentsSummary(): Promise<{ total: number; working: number; idle: number; stale: number; error: number }> {
+  return request('/agents/summary');
+}
+
 export async function spawnAgent(req: {
   project_id?: string;
   name: string;
@@ -136,6 +140,10 @@ export async function killAgent(id: string): Promise<void> {
 
 export async function sendAgentSignal(id: string, signal: 'pause' | 'resume' | 'stop'): Promise<void> {
   return request(`/agents/${id}/signal`, { method: 'POST', body: JSON.stringify({ signal }) });
+}
+
+export async function purgeStaleAgents(): Promise<{ updated: number }> {
+  return request('/agents/purge-stale', { method: 'POST' });
 }
 
 // Chat
@@ -332,6 +340,9 @@ export interface DiscordUser {
 export interface AppSettings {
   discord_user?: DiscordUser;
   discord_webhook_url?: string;
+  ruflo_enabled?: boolean;
+  ruflo_topology?: string;
+  ruflo_max_agents?: number;
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -415,4 +426,98 @@ export async function deleteNotification(id: string): Promise<void> {
 
 export async function subscribeToPush(subscription: PushSubscriptionJSON): Promise<void> {
   return request('/notifications/subscribe', { method: 'POST', body: JSON.stringify(subscription) });
+}
+
+// Kimi / Moonshot AI
+export interface KimiBalance {
+  available_balance: number;
+  voucher_balance: number;
+  cash_balance: number;
+}
+
+export interface KimiUsageTotals {
+  total_input: number;
+  total_output: number;
+  total_tokens: number;
+  total_calls: number;
+}
+
+export interface KimiUsageRecord {
+  id: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  conversation_id?: string;
+  timestamp: string;
+}
+
+export async function getKimiBalance(): Promise<KimiBalance> {
+  return request('/kimi/balance');
+}
+
+export async function getKimiUsageTotals(days?: number): Promise<KimiUsageTotals> {
+  const qs = days ? `?days=${days}` : '';
+  return request(`/kimi/usage${qs}`);
+}
+
+export async function getKimiUsageHistory(days?: number): Promise<KimiUsageRecord[]> {
+  const qs = days ? `?days=${days}` : '';
+  return request(`/kimi/usage/history${qs}`);
+}
+
+// Swarm Sessions
+export interface SwarmSession {
+  id: string;
+  topology: string;
+  max_agents: number;
+  status: string;
+  started_at: string;
+  stopped_at?: string;
+  agent_count: number;
+}
+
+export async function getSwarmSessions(): Promise<SwarmSession[]> {
+  return request('/swarm/sessions');
+}
+
+// Token Usage
+export interface TokenUsageSummary {
+  agent_id: string;
+  agent_name: string;
+  total_input: number;
+  total_output: number;
+  total_tokens: number;
+  last_used: string;
+}
+
+export interface TokenUsageRecord {
+  id: string;
+  agent_id: string;
+  conversation_id: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  timestamp: string;
+}
+
+export interface UsageTotals {
+  total_input: number;
+  total_output: number;
+  total_tokens: number;
+  record_count: number;
+}
+
+export async function getUsageByAgent(): Promise<TokenUsageSummary[]> {
+  return request('/usage/by-agent');
+}
+
+export async function getAgentUsage(agentId: string, days?: number): Promise<TokenUsageRecord[]> {
+  const qs = days ? `?days=${days}` : '';
+  return request(`/usage/by-agent/${encodeURIComponent(agentId)}${qs}`);
+}
+
+export async function getUsageTotals(days?: number): Promise<UsageTotals> {
+  const qs = days ? `?days=${days}` : '';
+  return request(`/usage${qs}`);
 }
