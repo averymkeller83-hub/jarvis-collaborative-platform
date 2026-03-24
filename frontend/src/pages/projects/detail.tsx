@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useState, useEffect, useRef } from 'react';
+import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -20,6 +20,15 @@ import {
   Activity as ActivityIcon,
   Settings2,
   ChevronDown,
+  Send,
+  ScrollText,
+  ExternalLink,
+  RotateCcw,
+  StopCircle,
+  PlayCircle,
+  PauseCircle,
+  FileText,
+  Terminal,
 } from 'lucide-react';
 import { GlassButton, StatusIndicator, EmptyState, LoadingSpinner } from '@/components/common';
 import { Header } from '@/components/layout';
@@ -35,10 +44,12 @@ import {
   getAgentMemories,
   updateAgentMemory,
   deleteAgentMemory,
+  getResearchSessions,
 } from '@/lib/api';
+import { useClaudeBridge } from '@/lib/use-claude-bridge';
 import { AGENT_SKILL_PRESETS, PROJECT_STATUS } from '@/lib/constants';
 import { formatRelativeTime, truncate } from '@/lib/utils';
-import type { Agent, Activity, Memory } from '@/types';
+import type { Agent, Activity, Memory, ResearchSession } from '@/types';
 
 // ─── Agent Modal (Spawn / Edit for this project) ─────────────────────
 
@@ -336,11 +347,13 @@ function ProjectAgentCard({
   onEdit,
   onChat,
   onMemories,
+  onViewOutput,
 }: {
   agent: Agent;
   onEdit: (a: Agent) => void;
   onChat: (a: Agent) => void;
   onMemories: (a: Agent) => void;
+  onViewOutput: (a: Agent) => void;
 }) {
   const handlePause = () => sendAgentSignal(agent.id, 'pause');
   const handleResume = () => sendAgentSignal(agent.id, 'resume');
@@ -398,6 +411,9 @@ function ProjectAgentCard({
             <Play className="w-3 h-3" /> Resume
           </GlassButton>
         )}
+        <GlassButton variant="ghost" size="sm" onClick={() => onViewOutput(agent)}>
+          <Terminal className="w-3 h-3" /> Output
+        </GlassButton>
         <GlassButton variant="ghost" size="sm" onClick={() => onEdit(agent)}>
           <Pencil className="w-3 h-3" /> Edit
         </GlassButton>
@@ -589,14 +605,195 @@ function DeleteConfirmModal({
 // ─── Activity Item ───────────────────────────────────────────────────
 
 function ActivityItem({ activity }: { activity: Activity }) {
+  const severityColor = {
+    info: 'text-blue-400',
+    success: 'text-emerald-400',
+    warning: 'text-amber-400',
+    error: 'text-red-400',
+    critical: 'text-red-500',
+  }[activity.severity] || 'text-white/40';
+
   return (
     <div className="flex items-start gap-3 py-2">
-      <div className="w-6 h-6 rounded-full bg-white/[0.06] flex items-center justify-center flex-shrink-0 mt-0.5">
-        <ActivityIcon className="w-3 h-3 text-white/40" />
+      <div className={`w-6 h-6 rounded-full bg-white/[0.06] flex items-center justify-center flex-shrink-0 mt-0.5`}>
+        <ActivityIcon className={`w-3 h-3 ${severityColor}`} />
       </div>
       <div className="flex-1 min-w-0">
-        <p className="text-sm text-white/70">{activity.description}</p>
-        <p className="text-xs text-white/30 mt-0.5">{formatRelativeTime(activity.timestamp)}</p>
+        <p className="text-sm text-white/70">{activity.description || activity.title}</p>
+        <div className="flex items-center gap-2 mt-0.5">
+          <p className="text-xs text-white/30">{formatRelativeTime(activity.timestamp)}</p>
+          {activity.actor_name && activity.actor_name !== 'System' && (
+            <span className="text-xs text-white/20">by {activity.actor_name}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Command Team Input ──────────────────────────────────────────────
+
+function CommandTeamInput({
+  projectId,
+  agents,
+}: {
+  projectId: string;
+  agents: Agent[];
+}) {
+  const [command, setCommand] = useState('');
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
+  const [showAgentSelect, setShowAgentSelect] = useState(false);
+  const { sendTeamCommand, teamCommandSending, teamCommandResult } = useClaudeBridge();
+
+  const activeAgents = agents.filter((a) => a.status === 'working' || a.status === 'idle');
+
+  const handleSend = () => {
+    if (!command.trim()) return;
+    const ids = selectedAgentIds.length > 0 ? selectedAgentIds : undefined;
+    sendTeamCommand(projectId, command.trim(), ids);
+    setCommand('');
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  };
+
+  const toggleAgent = (id: string) => {
+    setSelectedAgentIds((prev) =>
+      prev.includes(id) ? prev.filter((a) => a !== id) : [...prev, id]
+    );
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold text-white/50 uppercase tracking-wider flex items-center gap-2">
+          <Send className="w-4 h-4" /> Command Team
+        </h3>
+        {agents.length > 1 && (
+          <button
+            onClick={() => setShowAgentSelect(!showAgentSelect)}
+            className="text-xs text-white/40 hover:text-white/70 transition-all"
+          >
+            {selectedAgentIds.length > 0 ? `${selectedAgentIds.length} selected` : 'All agents'}
+          </button>
+        )}
+      </div>
+
+      {showAgentSelect && (
+        <div className="flex flex-wrap gap-1.5">
+          {activeAgents.map((agent) => (
+            <button
+              key={agent.id}
+              onClick={() => toggleAgent(agent.id)}
+              className={`px-2 py-1 rounded-lg text-xs font-medium transition-all border ${
+                selectedAgentIds.includes(agent.id)
+                  ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                  : 'bg-white/[0.04] text-white/50 border-white/[0.08] hover:bg-white/[0.08]'
+              }`}
+            >
+              {agent.name}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="flex gap-2">
+        <input
+          type="text"
+          value={command}
+          onChange={(e) => setCommand(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder="Type a command for the team..."
+          className="flex-1 bg-white/[0.06] border border-white/[0.1] rounded-xl px-4 py-2.5 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-blue-500/50 transition-all"
+          disabled={teamCommandSending}
+        />
+        <GlassButton
+          variant="primary"
+          onClick={handleSend}
+          disabled={!command.trim() || teamCommandSending}
+          loading={teamCommandSending}
+        >
+          <Send className="w-4 h-4" />
+        </GlassButton>
+      </div>
+
+      {teamCommandResult && (
+        <p className={`text-xs ${teamCommandResult.success ? 'text-emerald-400' : 'text-red-400'}`}>
+          {teamCommandResult.success
+            ? `Command sent to ${teamCommandResult.agentCount} agent(s)`
+            : teamCommandResult.message || 'Failed to send command'}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// ─── Output Log ──────────────────────────────────────────────────────
+
+function OutputLog({ projectId }: { projectId: string }) {
+  const logRef = useRef<HTMLDivElement>(null);
+  const { swarmOutputLog } = useClaudeBridge();
+
+  // Auto-scroll to bottom on new output
+  useEffect(() => {
+    if (logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight;
+    }
+  }, [swarmOutputLog]);
+
+  // Also fetch recent activities for this project as log entries
+  const { data: activityData } = useQuery({
+    queryKey: ['activities', 'output-log', projectId],
+    queryFn: () => getActivities({ projectId, limit: 50 }),
+    refetchInterval: 10000,
+  });
+
+  const logActivities = (activityData?.activities || [])
+    .filter((a) => a.activity_type === 'team-command' || a.activity_type === 'agent-output' || a.activity_type === 'deploy-step')
+    .slice(0, 30);
+
+  return (
+    <div>
+      <h3 className="text-sm font-semibold text-white/50 uppercase tracking-wider mb-3 flex items-center gap-2">
+        <ScrollText className="w-4 h-4" /> Output Log
+      </h3>
+      <div
+        ref={logRef}
+        className="bg-black/30 border border-white/[0.08] rounded-xl p-3 h-64 overflow-y-auto font-mono text-xs"
+      >
+        {logActivities.length === 0 && swarmOutputLog.length === 0 ? (
+          <p className="text-white/20 text-center py-4">No output yet</p>
+        ) : (
+          <>
+            {logActivities.map((activity) => (
+              <div key={activity.id} className="py-0.5">
+                <span className="text-white/20">[{new Date(activity.timestamp).toLocaleTimeString()}]</span>{' '}
+                <span className={
+                  activity.severity === 'error' ? 'text-red-400' :
+                  activity.severity === 'success' ? 'text-emerald-400' :
+                  'text-white/60'
+                }>
+                  {activity.title}
+                </span>
+                {activity.description && activity.description !== activity.title && (
+                  <span className="text-white/40"> — {truncate(activity.description, 100)}</span>
+                )}
+              </div>
+            ))}
+            {swarmOutputLog.map((output, i) => (
+              <div key={`swarm-${i}`} className="py-0.5">
+                <span className="text-white/20">[{new Date(output.timestamp).toLocaleTimeString()}]</span>{' '}
+                <span className={output.stream === 'stderr' ? 'text-red-400' : 'text-emerald-400'}>
+                  {output.data}
+                </span>
+              </div>
+            ))}
+          </>
+        )}
       </div>
     </div>
   );
@@ -608,6 +805,7 @@ export function ProjectDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const bridge = useClaudeBridge();
 
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -636,6 +834,17 @@ export function ProjectDetail() {
     refetchInterval: 10000,
   });
 
+  // Look up source research session that deployed this project
+  const { data: sourceResearch } = useQuery({
+    queryKey: ['research', 'source', id],
+    queryFn: async () => {
+      const { sessions } = await getResearchSessions({ status: 'deployed', limit: 50 });
+      return sessions.find((s: ResearchSession) => s.deployed_project_id === id) || null;
+    },
+    enabled: !!id,
+    staleTime: 60000,
+  });
+
   const activities = activityData?.activities || [];
 
   const handleProjectSaved = () => {
@@ -660,6 +869,39 @@ export function ProjectDetail() {
 
   const handleChat = (agent: Agent) => {
     navigate(`/chat?agentId=${agent.id}`);
+  };
+
+  const handleViewOutput = (agent: Agent) => {
+    navigate(`/chat?agentId=${agent.id}`);
+  };
+
+  // ─── Bulk agent controls ──────────────────────────────────────────
+  const handlePauseAll = async () => {
+    const working = agents.filter((a) => a.status === 'working');
+    await Promise.all(working.map((a) => sendAgentSignal(a.id, 'pause')));
+    queryClient.invalidateQueries({ queryKey: ['agents', 'project', id] });
+  };
+
+  const handleResumeAll = async () => {
+    const blocked = agents.filter((a) => a.status === 'blocked');
+    await Promise.all(blocked.map((a) => sendAgentSignal(a.id, 'resume')));
+    queryClient.invalidateQueries({ queryKey: ['agents', 'project', id] });
+  };
+
+  const handleStopProject = async () => {
+    const active = agents.filter((a) => a.status === 'working' || a.status === 'idle' || a.status === 'blocked');
+    await Promise.all(active.map((a) => sendAgentSignal(a.id, 'stop')));
+    if (id) {
+      await updateProject(id, { status: 'blocked' });
+    }
+    queryClient.invalidateQueries({ queryKey: ['agents', 'project', id] });
+    queryClient.invalidateQueries({ queryKey: ['project', id] });
+  };
+
+  const handleRedeploy = () => {
+    if (sourceResearch) {
+      bridge.sendResearchDeploy(sourceResearch.id);
+    }
   };
 
   if (projectLoading) {
@@ -731,12 +973,33 @@ export function ProjectDetail() {
             </div>
           </div>
 
-          {/* Description */}
-          {project.description && (
-            <div className="mb-6 bg-white/[0.04] border border-white/[0.08] rounded-xl p-4">
-              <p className="text-sm text-white/60">{project.description}</p>
+          {/* Project Overview */}
+          <div className="mb-6 bg-white/[0.04] border border-white/[0.08] rounded-xl p-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex-1 min-w-0">
+                {project.description && (
+                  <p className="text-sm text-white/60 mb-3">{project.description}</p>
+                )}
+                <div className="flex flex-wrap items-center gap-4 text-xs text-white/40">
+                  <span className="flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5" />
+                    Created {formatRelativeTime(project.created_at)}
+                  </span>
+                  <span>Status: <span className="text-white/70 capitalize">{project.status}</span></span>
+                  {sourceResearch && (
+                    <Link
+                      to="/research"
+                      className="flex items-center gap-1.5 text-blue-400 hover:text-blue-300 transition-all"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      Source: {sourceResearch.title}
+                      <ExternalLink className="w-3 h-3" />
+                    </Link>
+                  )}
+                </div>
+              </div>
             </div>
-          )}
+          </div>
 
           {/* Stats Row */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
@@ -761,42 +1024,92 @@ export function ProjectDetail() {
           {/* Two column layout */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Agents Section - 2 cols */}
-            <div className="lg:col-span-2">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="text-lg font-semibold text-white flex items-center gap-2">
-                  <Bot className="w-5 h-5 text-purple-400" />
-                  Agents
-                </h2>
-                <GlassButton variant="primary" size="sm" onClick={() => setShowAgentModal(true)}>
-                  <Plus className="w-3.5 h-3.5" /> Spawn Agent
-                </GlassButton>
-              </div>
-
-              {agents.length === 0 ? (
-                <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-8 text-center">
-                  <Bot className="w-8 h-8 text-white/20 mx-auto mb-3" />
-                  <p className="text-sm text-white/40 mb-3">No agents assigned to this project yet.</p>
+            <div className="lg:col-span-2 space-y-6">
+              <div>
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-lg font-semibold text-white flex items-center gap-2">
+                    <Bot className="w-5 h-5 text-purple-400" />
+                    Agents
+                  </h2>
                   <GlassButton variant="primary" size="sm" onClick={() => setShowAgentModal(true)}>
-                    <Plus className="w-3.5 h-3.5" /> Spawn First Agent
+                    <Plus className="w-3.5 h-3.5" /> Spawn Agent
                   </GlassButton>
                 </div>
-              ) : (
-                <div className="space-y-3">
-                  {agents.map((agent) => (
-                    <ProjectAgentCard
-                      key={agent.id}
-                      agent={agent}
-                      onEdit={setEditingAgent}
-                      onChat={handleChat}
-                      onMemories={setMemoriesAgent}
-                    />
-                  ))}
-                </div>
+
+                {agents.length === 0 ? (
+                  <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-8 text-center">
+                    <Bot className="w-8 h-8 text-white/20 mx-auto mb-3" />
+                    <p className="text-sm text-white/40 mb-3">No agents assigned to this project yet.</p>
+                    <GlassButton variant="primary" size="sm" onClick={() => setShowAgentModal(true)}>
+                      <Plus className="w-3.5 h-3.5" /> Spawn First Agent
+                    </GlassButton>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {agents.map((agent) => (
+                      <ProjectAgentCard
+                        key={agent.id}
+                        agent={agent}
+                        onEdit={setEditingAgent}
+                        onChat={handleChat}
+                        onMemories={setMemoriesAgent}
+                        onViewOutput={handleViewOutput}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Command Team */}
+              {agents.length > 0 && (
+                <CommandTeamInput projectId={id!} agents={agents} />
               )}
+
+              {/* Output Log */}
+              <OutputLog projectId={id!} />
             </div>
 
             {/* Right Sidebar */}
             <div className="space-y-6">
+              {/* Project Controls */}
+              {agents.length > 0 && (
+                <div>
+                  <h3 className="text-sm font-semibold text-white/50 uppercase tracking-wider mb-3 flex items-center gap-2">
+                    <PlayCircle className="w-4 h-4" /> Controls
+                  </h3>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={handlePauseAll}
+                      disabled={workingAgents === 0}
+                      className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/[0.08] text-amber-400/70 hover:bg-amber-500/10 hover:text-amber-400 hover:border-amber-500/20 transition-all text-xs font-medium disabled:opacity-30 disabled:pointer-events-none"
+                    >
+                      <PauseCircle className="w-3.5 h-3.5" /> Pause All
+                    </button>
+                    <button
+                      onClick={handleResumeAll}
+                      disabled={blockedAgents === 0}
+                      className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/[0.08] text-emerald-400/70 hover:bg-emerald-500/10 hover:text-emerald-400 hover:border-emerald-500/20 transition-all text-xs font-medium disabled:opacity-30 disabled:pointer-events-none"
+                    >
+                      <PlayCircle className="w-3.5 h-3.5" /> Resume All
+                    </button>
+                    <button
+                      onClick={handleStopProject}
+                      className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/[0.08] text-red-400/70 hover:bg-red-500/10 hover:text-red-400 hover:border-red-500/20 transition-all text-xs font-medium"
+                    >
+                      <StopCircle className="w-3.5 h-3.5" /> Stop Project
+                    </button>
+                    {sourceResearch && (
+                      <button
+                        onClick={handleRedeploy}
+                        className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/[0.08] text-blue-400/70 hover:bg-blue-500/10 hover:text-blue-400 hover:border-blue-500/20 transition-all text-xs font-medium"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Redeploy
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Project Actions */}
               <div>
                 <h3 className="text-sm font-semibold text-white/50 uppercase tracking-wider mb-3 flex items-center gap-2">
@@ -836,13 +1149,21 @@ export function ProjectDetail() {
                     <p className="text-[10px] text-white/30 uppercase tracking-wider">Path</p>
                     <p className="text-xs text-white/50 font-mono break-all">{project.path}</p>
                   </div>
+                  {sourceResearch && (
+                    <div>
+                      <p className="text-[10px] text-white/30 uppercase tracking-wider">Source Research</p>
+                      <Link to="/research" className="text-sm text-blue-400 hover:text-blue-300 transition-all">
+                        {sourceResearch.title}
+                      </Link>
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {/* Recent Activity */}
+              {/* Activity Timeline */}
               <div>
                 <h3 className="text-sm font-semibold text-white/50 uppercase tracking-wider mb-3 flex items-center gap-2">
-                  <ActivityIcon className="w-4 h-4" /> Recent Activity
+                  <ActivityIcon className="w-4 h-4" /> Activity Timeline
                 </h3>
                 {activities.length === 0 ? (
                   <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-4">
@@ -851,7 +1172,7 @@ export function ProjectDetail() {
                 ) : (
                   <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-4 max-h-80 overflow-y-auto">
                     <div className="divide-y divide-white/[0.06]">
-                      {activities.slice(0, 10).map((activity) => (
+                      {activities.map((activity) => (
                         <ActivityItem key={activity.id} activity={activity} />
                       ))}
                     </div>

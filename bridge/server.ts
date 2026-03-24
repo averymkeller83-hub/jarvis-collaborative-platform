@@ -55,7 +55,7 @@ function wsSend(data: string) {
 }
 
 interface IncomingMessage {
-  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy' | 'research.deploy';
+  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy' | 'research.deploy' | 'team.command';
   conversationId: string;
   message: string;
   authToken?: string;
@@ -68,6 +68,9 @@ interface IncomingMessage {
   researchId?: string;
   researchContent?: string;
   researchTitle?: string;
+  projectId?: string;
+  command?: string;
+  agentIds?: string[];
 }
 
 // ─── Persistence ─────────────────────────────────────────────────────
@@ -1788,6 +1791,65 @@ async function handleMaestroRequest(req: Request): Promise<Response | null> {
 
 // ─── Bun WebSocket Server ────────────────────────────────────────────
 
+// ─── Team Command Handler ────────────────────────────────────────────
+async function handleTeamCommand(projectId: string, command: string, agentIds?: string[], authToken?: string) {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
+  // Fetch agents for this project if no specific IDs given
+  let targetIds = agentIds;
+  if (!targetIds || targetIds.length === 0) {
+    const res = await fetch(`${WORKER_API_BASE}/agents?projectId=${projectId}`, { headers });
+    if (res.ok) {
+      const agents = await res.json() as { id: string; status: string }[];
+      targetIds = agents
+        .filter((a) => a.status === 'working' || a.status === 'idle')
+        .map((a) => a.id);
+    }
+  }
+
+  if (!targetIds || targetIds.length === 0) {
+    wsSend(JSON.stringify({ type: 'team.command.result', success: false, message: 'No active agents found' }));
+    return;
+  }
+
+  wsSend(JSON.stringify({ type: 'team.command.started', projectId, agentCount: targetIds.length, command }));
+
+  const results: { agentId: string; success: boolean; error?: string }[] = [];
+
+  for (const agentId of targetIds) {
+    try {
+      // Post the command as an activity so agents pick it up
+      await fetch(`${WORKER_API_BASE}/activities`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          activity_type: 'team-command',
+          title: `Team command: ${command.slice(0, 80)}`,
+          description: command,
+          actor_type: 'user',
+          actor_name: 'JARVIS',
+          project_id: projectId,
+          agent_id: agentId,
+          metadata: { command, source: 'team-command' },
+        }),
+      });
+      results.push({ agentId, success: true });
+    } catch (err) {
+      results.push({ agentId, success: false, error: String(err) });
+    }
+  }
+
+  wsSend(JSON.stringify({
+    type: 'team.command.result',
+    success: true,
+    projectId,
+    agentCount: targetIds.length,
+    results,
+    command,
+  }));
+}
+
 console.log(`[bridge] Claude bridge starting on ws://127.0.0.1:${PORT}`);
 console.log(`[bridge] Maestro HTTP routes available at http://127.0.0.1:${PORT}/maestro/*`);
 
@@ -1856,6 +1918,12 @@ Bun.serve({
           await handleResearchDeploy(msg.researchId, msg.researchContent, msg.researchTitle, msg.authToken);
         } catch (err) {
           wsSend(JSON.stringify({ type: 'deploy_error', step: 0, message: String(err) }));
+        }
+      } else if (msg.type === 'team.command') {
+        try {
+          await handleTeamCommand(msg.projectId!, msg.command!, msg.agentIds, msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'team.command.error', message: String(err) }));
         }
       } else if (msg.type === 'chat.send' || msg.type === 'chat.resume') {
         if (!msg.conversationId || !msg.message) {

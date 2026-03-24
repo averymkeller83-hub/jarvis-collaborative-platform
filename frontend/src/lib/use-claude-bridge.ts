@@ -96,6 +96,14 @@ function initialDeployState(): DeployPipelineState {
   };
 }
 
+export interface TeamCommandResult {
+  success: boolean;
+  projectId?: string;
+  agentCount?: number;
+  command?: string;
+  message?: string;
+}
+
 export interface UseClaudeBridgeReturn {
   isAvailable: boolean;
   status: Status;
@@ -131,6 +139,10 @@ export interface UseClaudeBridgeReturn {
   deployPipeline: DeployPipelineState;
   sendResearchDeploy: (researchId: string) => void;
   resetDeployPipeline: () => void;
+  /** Team command */
+  sendTeamCommand: (projectId: string, command: string, agentIds?: string[]) => void;
+  teamCommandResult: TeamCommandResult | null;
+  teamCommandSending: boolean;
 }
 
 export function useClaudeBridge(): UseClaudeBridgeReturn {
@@ -154,6 +166,9 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   const [swarmStopped, setSwarmStopped] = useState(false);
   // Deploy pipeline state
   const [deployPipeline, setDeployPipeline] = useState<DeployPipelineState>(initialDeployState());
+  // Team command state
+  const [teamCommandResult, setTeamCommandResult] = useState<TeamCommandResult | null>(null);
+  const [teamCommandSending, setTeamCommandSending] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -423,6 +438,24 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
         return;
       }
 
+      // ─── Team Command Events ──────────────────────────────────────
+      if (data.type === 'team.command.started') {
+        setTeamCommandSending(true);
+        return;
+      }
+
+      if (data.type === 'team.command.result') {
+        setTeamCommandSending(false);
+        setTeamCommandResult(data as TeamCommandResult);
+        return;
+      }
+
+      if (data.type === 'team.command.error') {
+        setTeamCommandSending(false);
+        setTeamCommandResult({ success: false, message: data.message });
+        return;
+      }
+
       if (data.type === 'memory_context') {
         setMemoryContext(data.context || null);
         return;
@@ -548,6 +581,19 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     setDeployPipeline(initialDeployState());
   }, []);
 
+  const sendTeamCommand = useCallback(
+    (projectId: string, command: string, agentIds?: string[]) => {
+      if (!wsRef.current || status !== 'connected') return;
+      setTeamCommandSending(true);
+      setTeamCommandResult(null);
+      const token = localStorage.getItem('jarvis_token');
+      wsRef.current.send(
+        JSON.stringify({ type: 'team.command', projectId, command, agentIds, authToken: token || undefined })
+      );
+    },
+    [status],
+  );
+
   const retry = useCallback(() => {
     connect();
   }, [connect]);
@@ -583,5 +629,9 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     deployPipeline,
     sendResearchDeploy,
     resetDeployPipeline,
+    // Team command
+    sendTeamCommand,
+    teamCommandResult,
+    teamCommandSending,
   };
 }
