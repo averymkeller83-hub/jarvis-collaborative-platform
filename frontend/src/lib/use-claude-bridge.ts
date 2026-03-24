@@ -46,6 +46,56 @@ export interface SwarmOutput {
   timestamp: string;
 }
 
+export interface DeployPipelineStep {
+  step: number;
+  label: string;
+  status: 'pending' | 'active' | 'done' | 'error';
+  message?: string;
+}
+
+export interface DeployPipelineState {
+  active: boolean;
+  steps: DeployPipelineStep[];
+  currentStep: number;
+  error: string | null;
+  errorStep: number | null;
+  projectId: string | null;
+  agentIds: string[];
+  swarmSessionId: string | null;
+  researchId: string | null;
+  roles: string[];
+  complete: boolean;
+}
+
+const DEPLOY_STEP_LABELS = [
+  'Fetching research...',
+  'Creating project...',
+  'Planning agent team...',
+  'Spawning agents...',
+  'Initializing swarm...',
+  'Deploy complete!',
+];
+
+function initialDeployState(): DeployPipelineState {
+  return {
+    active: false,
+    steps: DEPLOY_STEP_LABELS.map((label, i) => ({
+      step: i + 1,
+      label,
+      status: 'pending' as const,
+    })),
+    currentStep: 0,
+    error: null,
+    errorStep: null,
+    projectId: null,
+    agentIds: [],
+    swarmSessionId: null,
+    researchId: null,
+    roles: [],
+    complete: false,
+  };
+}
+
 export interface UseClaudeBridgeReturn {
   isAvailable: boolean;
   status: Status;
@@ -77,6 +127,10 @@ export interface UseClaudeBridgeReturn {
   /** New protocol: swarm stopped event */
   swarmStopped: boolean;
   clearSwarmOutputLog: () => void;
+  /** Deploy pipeline state */
+  deployPipeline: DeployPipelineState;
+  sendResearchDeploy: (researchId: string) => void;
+  resetDeployPipeline: () => void;
 }
 
 export function useClaudeBridge(): UseClaudeBridgeReturn {
@@ -98,6 +152,8 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   const [swarmAgentUpdates, setSwarmAgentUpdates] = useState<SwarmAgentUpdate[]>([]);
   const [swarmOutputLog, setSwarmOutputLog] = useState<SwarmOutput[]>([]);
   const [swarmStopped, setSwarmStopped] = useState(false);
+  // Deploy pipeline state
+  const [deployPipeline, setDeployPipeline] = useState<DeployPipelineState>(initialDeployState());
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -269,6 +325,104 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
         return;
       }
 
+      // ─── Deploy Pipeline Events ──────────────────────────────────
+      if (data.type === 'deploy_started') {
+        setDeployPipeline((prev) => {
+          const steps = prev.steps.map((s) =>
+            s.step <= data.step ? { ...s, status: data.done ? 'done' as const : 'active' as const, message: data.message } : s
+          );
+          return { ...prev, active: true, steps, currentStep: data.step };
+        });
+        return;
+      }
+
+      if (data.type === 'deploy_team_planned') {
+        setDeployPipeline((prev) => {
+          const steps = prev.steps.map((s) => {
+            if (s.step < data.step) return { ...s, status: 'done' as const };
+            if (s.step === data.step) return { ...s, status: data.done ? 'done' as const : 'active' as const, message: data.message };
+            return s;
+          });
+          return {
+            ...prev,
+            steps,
+            currentStep: data.step,
+            projectId: data.projectId || prev.projectId,
+            roles: data.roles || prev.roles,
+          };
+        });
+        return;
+      }
+
+      if (data.type === 'deploy_agents_spawned') {
+        setDeployPipeline((prev) => {
+          const steps = prev.steps.map((s) => {
+            if (s.step < data.step) return { ...s, status: 'done' as const };
+            if (s.step === data.step) return { ...s, status: data.done ? 'done' as const : 'active' as const, message: data.message };
+            return s;
+          });
+          return {
+            ...prev,
+            steps,
+            currentStep: data.step,
+            agentIds: data.agentIds || prev.agentIds,
+          };
+        });
+        return;
+      }
+
+      if (data.type === 'deploy_swarm_started') {
+        setDeployPipeline((prev) => {
+          const steps = prev.steps.map((s) => {
+            if (s.step < data.step) return { ...s, status: 'done' as const };
+            if (s.step === data.step) return { ...s, status: data.done ? 'done' as const : 'active' as const, message: data.message };
+            return s;
+          });
+          return {
+            ...prev,
+            steps,
+            currentStep: data.step,
+            swarmSessionId: data.swarmSessionId || prev.swarmSessionId,
+          };
+        });
+        return;
+      }
+
+      if (data.type === 'deploy_complete') {
+        setDeployPipeline((prev) => {
+          const steps = prev.steps.map((s) => ({ ...s, status: 'done' as const }));
+          return {
+            ...prev,
+            steps,
+            currentStep: data.step,
+            complete: true,
+            projectId: data.projectId || prev.projectId,
+            agentIds: data.agentIds || prev.agentIds,
+            swarmSessionId: data.swarmSessionId || prev.swarmSessionId,
+            researchId: data.researchId || prev.researchId,
+          };
+        });
+        return;
+      }
+
+      if (data.type === 'deploy_error') {
+        setDeployPipeline((prev) => {
+          const steps = prev.steps.map((s) => {
+            if (s.step < data.step) return s; // keep done states
+            if (s.step === data.step) return { ...s, status: 'error' as const, message: data.message };
+            return s;
+          });
+          return {
+            ...prev,
+            steps,
+            currentStep: data.step,
+            error: data.message,
+            errorStep: data.step,
+          };
+        });
+        return;
+      }
+
       if (data.type === 'memory_context') {
         setMemoryContext(data.context || null);
         return;
@@ -378,6 +532,22 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     setSwarmAgentUpdates([]);
   }, []);
 
+  const sendResearchDeploy = useCallback(
+    (researchId: string) => {
+      if (!wsRef.current || status !== 'connected') return;
+      setDeployPipeline({ ...initialDeployState(), active: true });
+      const token = localStorage.getItem('jarvis_token');
+      wsRef.current.send(
+        JSON.stringify({ type: 'research.deploy', researchId, authToken: token || undefined })
+      );
+    },
+    [status],
+  );
+
+  const resetDeployPipeline = useCallback(() => {
+    setDeployPipeline(initialDeployState());
+  }, []);
+
   const retry = useCallback(() => {
     connect();
   }, [connect]);
@@ -409,5 +579,9 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     swarmOutputLog,
     swarmStopped,
     clearSwarmOutputLog,
+    // Deploy pipeline
+    deployPipeline,
+    sendResearchDeploy,
+    resetDeployPipeline,
   };
 }

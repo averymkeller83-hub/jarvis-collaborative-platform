@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { FlaskConical, Plus, Rocket, Archive, Eye, X, Trash2, Download, FileText, Printer } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { FlaskConical, Plus, Rocket, Archive, Eye, X, Trash2, Download, FileText, Printer, Check, AlertCircle, Loader2, ExternalLink, RotateCcw } from 'lucide-react';
 import { GlassCard, GlassButton, SearchInput, EmptyState } from '@/components/common';
 import { Header } from '@/components/layout';
 import {
@@ -8,14 +9,44 @@ import {
   createResearchSession,
   updateResearchSession,
   deleteResearchSession,
-  createProject,
-  spawnAgent,
 } from '@/lib/api';
-import { AGENT_SKILL_PRESETS } from '@/lib/constants';
 import { formatRelativeTime } from '@/lib/utils';
 import { cn } from '@/lib/utils';
 import { exportAsMarkdown, exportAsPdf } from '@/lib/research-export';
+import { useClaudeBridge } from '@/lib/use-claude-bridge';
+import type { DeployPipelineStep } from '@/lib/use-claude-bridge';
 import type { ResearchSession } from '@/types';
+
+// ─── Deploy Step Indicator ───────────────────────────────────────────
+
+function DeployStepIcon({ status }: { status: DeployPipelineStep['status'] }) {
+  if (status === 'done') {
+    return (
+      <span className="flex items-center justify-center w-6 h-6 rounded-full bg-green-500/20 border border-green-500/40">
+        <Check className="w-3.5 h-3.5 text-green-400" />
+      </span>
+    );
+  }
+  if (status === 'active') {
+    return (
+      <span className="flex items-center justify-center w-6 h-6 rounded-full bg-blue-500/20 border border-blue-500/40">
+        <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin" />
+      </span>
+    );
+  }
+  if (status === 'error') {
+    return (
+      <span className="flex items-center justify-center w-6 h-6 rounded-full bg-red-500/20 border border-red-500/40">
+        <AlertCircle className="w-3.5 h-3.5 text-red-400" />
+      </span>
+    );
+  }
+  return (
+    <span className="flex items-center justify-center w-6 h-6 rounded-full bg-white/[0.06] border border-white/[0.1]">
+      <span className="w-2 h-2 rounded-full bg-white/20" />
+    </span>
+  );
+}
 
 // ─── Deploy Modal ────────────────────────────────────────────────────
 
@@ -25,179 +56,191 @@ interface DeployModalProps {
   onDeployed: () => void;
 }
 
-interface AgentConfig {
-  name: string;
-  skills: string[];
-}
-
 function DeployModal({ session, onClose, onDeployed }: DeployModalProps) {
-  const [projectName, setProjectName] = useState(session.title);
-  const [agents, setAgents] = useState<AgentConfig[]>([{ name: 'Researcher', skills: ['research'] }]);
-  const [deploying, setDeploying] = useState(false);
+  const navigate = useNavigate();
+  const { isAvailable, deployPipeline, sendResearchDeploy, resetDeployPipeline } = useClaudeBridge();
+  const [phase, setPhase] = useState<'confirm' | 'progress'>('confirm');
 
-  const addAgent = () => {
-    setAgents((prev) => [...prev, { name: '', skills: [] }]);
-  };
+  // Reset pipeline state when modal opens
+  useEffect(() => {
+    resetDeployPipeline();
+    return () => resetDeployPipeline();
+  }, [resetDeployPipeline]);
 
-  const removeAgent = (index: number) => {
-    setAgents((prev) => prev.filter((_, i) => i !== index));
-  };
-
-  const updateAgentName = (index: number, name: string) => {
-    setAgents((prev) => prev.map((a, i) => (i === index ? { ...a, name } : a)));
-  };
-
-  const toggleAgentSkill = (index: number, skillId: string) => {
-    setAgents((prev) =>
-      prev.map((a, i) =>
-        i === index
-          ? { ...a, skills: a.skills.includes(skillId) ? a.skills.filter((s) => s !== skillId) : [...a.skills, skillId] }
-          : a
-      )
-    );
-  };
-
-  const handleDeploy = async () => {
-    if (!projectName.trim() || agents.length === 0 || agents.some((a) => !a.name.trim())) return;
-    setDeploying(true);
-
-    try {
-      const project = await createProject({
-        name: projectName.trim(),
-        path: `/research/${session.id}`,
-        description: `Research: ${session.summary || session.title}\n\n${session.content}`,
-        teams_enabled: agents.length > 1 ? 1 : 0,
-      });
-
-      for (const agent of agents) {
-        const skillPrompts = agent.skills
-          .map((id) => AGENT_SKILL_PRESETS.find((s) => s.id === id)?.prompt)
-          .filter(Boolean);
-        const systemPrompt = [
-          `You are working on a research-driven project. Here is the research context:\n\nTitle: ${session.title}\nSummary: ${session.summary}\n\nFull Research:\n${session.content}`,
-          ...skillPrompts,
-        ]
-          .filter(Boolean)
-          .join('\n\n');
-
-        await spawnAgent({
-          project_id: project.id,
-          name: agent.name.trim(),
-          system_prompt: systemPrompt,
-          skills: agent.skills,
-        });
-      }
-
-      await updateResearchSession(session.id, {
-        status: 'deployed',
-        deployed_project_id: project.id,
-      });
-
+  // Notify parent when deploy completes
+  useEffect(() => {
+    if (deployPipeline.complete) {
       onDeployed();
+    }
+  }, [deployPipeline.complete, onDeployed]);
+
+  const handleLaunch = () => {
+    setPhase('progress');
+    sendResearchDeploy(session.id);
+  };
+
+  const handleRetry = () => {
+    resetDeployPipeline();
+    sendResearchDeploy(session.id);
+  };
+
+  const handleViewProject = () => {
+    if (deployPipeline.projectId) {
       onClose();
-    } catch (err) {
-      console.error('Deploy error:', err);
-    } finally {
-      setDeploying(false);
+      navigate(`/projects/${deployPipeline.projectId}`);
     }
   };
 
+  const canClose = phase === 'confirm' || deployPipeline.complete || deployPipeline.error;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+      onClick={canClose ? onClose : undefined}
+    >
       <div
         className="bg-[#1a1a2e] border border-white/[0.12] rounded-2xl w-full max-w-lg mx-4 shadow-2xl max-h-[85vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/[0.08]">
           <div className="flex items-center gap-2">
             <Rocket className="w-5 h-5 text-blue-400" />
-            <h2 className="text-lg font-semibold text-white">Deploy Research</h2>
+            <h2 className="text-lg font-semibold text-white">
+              {phase === 'confirm' ? 'Deploy Research' : 'Deploying...'}
+            </h2>
           </div>
-          <button onClick={onClose} className="p-1.5 text-white/40 hover:text-white hover:bg-white/[0.08] rounded-lg transition-all">
-            <X className="w-4 h-4" />
-          </button>
+          {canClose && (
+            <button
+              onClick={onClose}
+              className="p-1.5 text-white/40 hover:text-white hover:bg-white/[0.08] rounded-lg transition-all"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-white/70 mb-1.5">Project Name</label>
-            <input
-              type="text"
-              value={projectName}
-              onChange={(e) => setProjectName(e.target.value)}
-              className="w-full bg-white/[0.06] border border-white/[0.1] rounded-xl px-4 py-2.5 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-blue-500/50 transition-all"
-            />
-          </div>
+          {phase === 'confirm' ? (
+            /* ─── Confirmation View ─────────────────────────────────── */
+            <>
+              <div>
+                <p className="text-xs text-white/40 uppercase tracking-wider mb-1">Research Title</p>
+                <p className="text-sm font-medium text-white">{session.title}</p>
+              </div>
 
-          <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
-            <p className="text-xs text-white/40 mb-1">Research Context</p>
-            <p className="text-sm text-white/70 line-clamp-3">{session.summary || session.title}</p>
-          </div>
+              {session.summary && (
+                <div>
+                  <p className="text-xs text-white/40 uppercase tracking-wider mb-1">Summary</p>
+                  <p className="text-sm text-white/70">{session.summary}</p>
+                </div>
+              )}
 
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <label className="block text-sm font-medium text-white/70">Agents</label>
-              <button
-                onClick={addAgent}
-                className="flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 transition-colors"
-              >
-                <Plus className="w-3 h-3" />
-                Add Agent
-              </button>
-            </div>
+              <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
+                <p className="text-xs text-white/40 mb-1.5">This will:</p>
+                <ul className="text-xs text-white/60 space-y-1">
+                  <li className="flex items-center gap-2"><span className="w-1 h-1 rounded-full bg-blue-400" />Create a new project from this research</li>
+                  <li className="flex items-center gap-2"><span className="w-1 h-1 rounded-full bg-blue-400" />Generate an AI-powered team plan (3-5 agents)</li>
+                  <li className="flex items-center gap-2"><span className="w-1 h-1 rounded-full bg-blue-400" />Spawn and initialize the agent team</li>
+                  <li className="flex items-center gap-2"><span className="w-1 h-1 rounded-full bg-blue-400" />Start the swarm and begin work</li>
+                </ul>
+              </div>
 
-            <div className="space-y-3">
-              {agents.map((agent, index) => (
-                <div key={index} className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-3 space-y-2">
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={agent.name}
-                      onChange={(e) => updateAgentName(index, e.target.value)}
-                      placeholder="Agent name"
-                      className="flex-1 bg-white/[0.06] border border-white/[0.1] rounded-lg px-3 py-2 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-blue-500/50 transition-all"
+              {!isAvailable && (
+                <div className="bg-yellow-500/10 border border-yellow-500/20 rounded-xl p-3">
+                  <p className="text-xs text-yellow-300">Bridge is not connected. Deploy requires an active bridge connection.</p>
+                </div>
+              )}
+            </>
+          ) : (
+            /* ─── Progress Stepper View ─────────────────────────────── */
+            <div className="space-y-1">
+              {deployPipeline.steps.map((step, i) => (
+                <div key={step.step} className="flex items-start gap-3 relative">
+                  {/* Vertical connector line */}
+                  {i < deployPipeline.steps.length - 1 && (
+                    <span
+                      className={cn(
+                        'absolute left-[11px] top-7 w-px h-[calc(100%+4px-28px)]',
+                        step.status === 'done' ? 'bg-green-500/30' : 'bg-white/[0.08]'
+                      )}
                     />
-                    {agents.length > 1 && (
-                      <button
-                        onClick={() => removeAgent(index)}
-                        className="p-1.5 text-white/30 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-all"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                  )}
+                  <div className="flex-shrink-0 pt-0.5">
+                    <DeployStepIcon status={step.status} />
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {AGENT_SKILL_PRESETS.map((skill) => (
-                      <button
-                        key={skill.id}
-                        onClick={() => toggleAgentSkill(index, skill.id)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all border ${
-                          agent.skills.includes(skill.id)
-                            ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
-                            : 'bg-white/[0.04] text-white/50 border-white/[0.08] hover:bg-white/[0.08] hover:text-white/70'
-                        }`}
-                      >
-                        {skill.label}
-                      </button>
-                    ))}
+                  <div className="flex-1 pb-4">
+                    <p
+                      className={cn(
+                        'text-sm font-medium',
+                        step.status === 'done' && 'text-green-300',
+                        step.status === 'active' && 'text-blue-300',
+                        step.status === 'error' && 'text-red-300',
+                        step.status === 'pending' && 'text-white/40'
+                      )}
+                    >
+                      {step.label}
+                    </p>
+                    {step.message && step.status !== 'pending' && (
+                      <p className={cn(
+                        'text-xs mt-0.5',
+                        step.status === 'error' ? 'text-red-300/70' : 'text-white/40'
+                      )}>
+                        {step.message}
+                      </p>
+                    )}
                   </div>
                 </div>
               ))}
+
+              {/* Roles preview */}
+              {deployPipeline.roles.length > 0 && (
+                <div className="mt-2 bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
+                  <p className="text-xs text-white/40 mb-1.5">Agent Team</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {deployPipeline.roles.map((role) => (
+                      <span key={role} className="px-2 py-0.5 text-xs font-medium bg-purple-500/15 text-purple-300 border border-purple-500/20 rounded-md">
+                        {role}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
+          )}
         </div>
 
+        {/* Footer */}
         <div className="flex justify-end gap-2 px-6 py-4 border-t border-white/[0.08]">
-          <GlassButton variant="ghost" onClick={onClose}>Cancel</GlassButton>
-          <GlassButton
-            variant="primary"
-            onClick={handleDeploy}
-            disabled={!projectName.trim() || agents.length === 0 || agents.some((a) => !a.name.trim()) || deploying}
-            loading={deploying}
-          >
-            <Rocket className="w-4 h-4" />
-            Deploy
-          </GlassButton>
+          {phase === 'confirm' ? (
+            <>
+              <GlassButton variant="ghost" onClick={onClose}>Cancel</GlassButton>
+              <GlassButton variant="primary" onClick={handleLaunch} disabled={!isAvailable}>
+                <Rocket className="w-4 h-4" />
+                Launch Agent Team
+              </GlassButton>
+            </>
+          ) : deployPipeline.complete ? (
+            <>
+              <GlassButton variant="ghost" onClick={onClose}>Close</GlassButton>
+              {deployPipeline.projectId && (
+                <GlassButton variant="primary" onClick={handleViewProject}>
+                  <ExternalLink className="w-4 h-4" />
+                  View Project
+                </GlassButton>
+              )}
+            </>
+          ) : deployPipeline.error ? (
+            <>
+              <GlassButton variant="ghost" onClick={onClose}>Close</GlassButton>
+              <GlassButton variant="primary" onClick={handleRetry}>
+                <RotateCcw className="w-4 h-4" />
+                Retry
+              </GlassButton>
+            </>
+          ) : (
+            <p className="text-xs text-white/40">Deploying — please wait...</p>
+          )}
         </div>
       </div>
     </div>
