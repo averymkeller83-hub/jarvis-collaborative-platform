@@ -161,6 +161,141 @@ When you learn something important about the user, their preferences, or key fac
 <memory key="short_key_name">content to remember</memory>
 You can output multiple memory tags. They will be saved automatically and not shown to the user. Use descriptive snake_case keys. Only save genuinely useful, stable information — not transient details.`;
 
+// ─── Agent Status Helpers ────────────────────────────────────────────
+
+/** Send a heartbeat for an agent */
+async function sendAgentHeartbeat(
+  agentId: string,
+  body?: Record<string, unknown>,
+  authToken?: string,
+): Promise<void> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    await fetch(`${WORKER_API_BASE}/agents/${agentId}/heartbeat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body || {}),
+    });
+    console.log(`[AgentStatus] Heartbeat sent for agent ${agentId}`);
+  } catch (err) {
+    console.error(`[AgentStatus] Failed to send heartbeat for agent ${agentId}:`, err);
+  }
+}
+
+/** Update an agent's status via PATCH */
+async function updateAgentStatus(
+  agentId: string,
+  status: string,
+  extra?: Record<string, unknown>,
+  authToken?: string,
+): Promise<void> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    await fetch(`${WORKER_API_BASE}/agents/${agentId}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status, ...extra }),
+    });
+    console.log(`[AgentStatus] Agent ${agentId} status updated to "${status}"`);
+  } catch (err) {
+    console.error(`[AgentStatus] Failed to update status for agent ${agentId}:`, err);
+  }
+}
+
+/** Maps agentId → heartbeat interval timer */
+const heartbeatIntervals = new Map<string, ReturnType<typeof setInterval>>();
+
+const HEARTBEAT_INTERVAL_MS = 60_000; // 60 seconds
+
+/** Start periodic heartbeat for an agent while its process is running */
+function startAgentHeartbeat(agentId: string, authToken?: string): void {
+  // Clear any existing interval for this agent
+  stopAgentHeartbeat(agentId);
+
+  const interval = setInterval(() => {
+    sendAgentHeartbeat(agentId, { status: 'working' }, authToken);
+  }, HEARTBEAT_INTERVAL_MS);
+
+  heartbeatIntervals.set(agentId, interval);
+  console.log(`[AgentStatus] Started periodic heartbeat for agent ${agentId} (every ${HEARTBEAT_INTERVAL_MS / 1000}s)`);
+}
+
+/** Stop periodic heartbeat for an agent */
+function stopAgentHeartbeat(agentId: string): void {
+  const interval = heartbeatIntervals.get(agentId);
+  if (interval) {
+    clearInterval(interval);
+    heartbeatIntervals.delete(agentId);
+    console.log(`[AgentStatus] Stopped periodic heartbeat for agent ${agentId}`);
+  }
+}
+
+// ─── RuFlow Agent Status Polling ─────────────────────────────────────
+
+let rufloStatusInterval: ReturnType<typeof setInterval> | null = null;
+const RUFLO_POLL_INTERVAL_MS = 30_000; // 30 seconds
+
+/** Parse ruflo status output and update each agent in the Worker API */
+async function pollRufloAgentStatuses(authToken?: string): Promise<void> {
+  try {
+    const proc = Bun.spawn([RUFLO_BIN, 'status', '--format', 'json'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: cleanEnv,
+      cwd: PROJECT_ROOT,
+    });
+    const output = await new Response(proc.stdout).text();
+    await new Response(proc.stderr).text(); // drain stderr
+
+    if (!output.trim()) return;
+    const data = JSON.parse(output);
+
+    // Expected shape: { agents: [{ id, status, task, ... }] } or similar
+    const agents = data.agents || data.swarm?.agents || [];
+    for (const agent of agents) {
+      if (!agent.id) continue;
+      const statusMap: Record<string, string> = {
+        running: 'working',
+        active: 'working',
+        idle: 'idle',
+        completed: 'complete',
+        failed: 'error',
+        error: 'error',
+        stopped: 'terminated',
+      };
+      const mappedStatus = statusMap[agent.status?.toLowerCase()] || agent.status;
+      await sendAgentHeartbeat(agent.id, {
+        status: mappedStatus,
+        current_task: agent.task || agent.current_task || undefined,
+      }, authToken);
+      console.log(`[AgentStatus] RuFlow agent ${agent.id}: ${mappedStatus}`);
+    }
+  } catch (err) {
+    // ruflo may not be running — this is expected and non-fatal
+    console.log(`[AgentStatus] RuFlow status poll skipped: ${err}`);
+  }
+}
+
+/** Start polling RuFlow for agent statuses */
+function startRufloStatusPolling(authToken?: string): void {
+  if (rufloStatusInterval) return; // already polling
+  rufloStatusInterval = setInterval(() => {
+    pollRufloAgentStatuses(authToken);
+  }, RUFLO_POLL_INTERVAL_MS);
+  console.log(`[AgentStatus] Started RuFlow status polling (every ${RUFLO_POLL_INTERVAL_MS / 1000}s)`);
+}
+
+/** Stop polling RuFlow for agent statuses */
+function stopRufloStatusPolling(): void {
+  if (rufloStatusInterval) {
+    clearInterval(rufloStatusInterval);
+    rufloStatusInterval = null;
+    console.log(`[AgentStatus] Stopped RuFlow status polling`);
+  }
+}
+
 // ─── Handle Swarm Status ─────────────────────────────────────────────
 
 const RUFLO_BIN = process.env.RUFLO_BIN || `${process.env.HOME}/.npm-global/bin/ruflo`;
@@ -268,6 +403,10 @@ async function handleSwarmInit(topology: string, maxAgents: number, authToken?: 
       console.log('[bridge] ruflo swarm init stderr:', errText.slice(0, 200));
     }
 
+    // Start polling RuFlow for agent statuses now that swarm is running
+    startRufloStatusPolling(authToken);
+    console.log(`[AgentStatus] Swarm session ${sessionId} initialized — RuFlow polling started`);
+
     wsSend(JSON.stringify({ type: 'swarm.init.done', sessionId }));
   } catch (err) {
     wsSend(JSON.stringify({ type: 'swarm.init.output', data: `Error: ${err}` }));
@@ -280,10 +419,14 @@ async function handleSwarmInit(topology: string, maxAgents: number, authToken?: 
 async function handleSwarmStop(authToken?: string) {
   console.log('[bridge] Spawning ruflo swarm stop');
 
+  // Stop RuFlow agent status polling
+  stopRufloStatusPolling();
+
   // Stop persistent session record
   if (activeSwarmSessionId) {
     await stopSwarmSession(activeSwarmSessionId, authToken);
     activeSwarmSessionId = null;
+    console.log(`[AgentStatus] Swarm stopped — RuFlow polling stopped`);
   }
 
   try {
@@ -583,12 +726,11 @@ async function handleChatMessage(msg: IncomingMessage) {
     procEnv.CLAUDE_FLOW_HOOKS_ENABLED = 'true';
   }
 
-  // Send heartbeat for agent activity tracking
+  // Send initial heartbeat and start periodic heartbeats for agent tracking
   if (agentId) {
-    fetch(`${WORKER_API_BASE}/agents/${agentId}/heartbeat`, {
-      method: 'POST',
-      headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : {},
-    }).catch(() => {});
+    await sendAgentHeartbeat(agentId, { status: 'working', current_task: message.slice(0, 200) }, authToken);
+    startAgentHeartbeat(agentId, authToken);
+    console.log(`[AgentStatus] Agent ${agentId} marked as working for conversation ${conversationId}`);
   }
 
   console.log(`[bridge] Spawning claude for ${conversationId}${existingSessionId ? ` (resume ${existingSessionId.slice(0, 8)}...)` : ' (new session)'}${teamsEnabledMap.get(conversationId) ? ' [teams]' : ''}`);
@@ -777,20 +919,32 @@ async function handleChatMessage(msg: IncomingMessage) {
     } catch {}
   }
 
-  // Read stderr for debugging
+  // Read stderr for debugging and error detection
+  let stderrText = '';
   try {
-    const errText = await new Response(proc.stderr).text();
-    if (errText.trim()) {
-      console.log(`[bridge] claude stderr for ${conversationId}:`, errText.slice(0, 200));
+    stderrText = await new Response(proc.stderr).text();
+    if (stderrText.trim()) {
+      console.log(`[bridge] claude stderr for ${conversationId}:`, stderrText.slice(0, 200));
     }
   } catch {}
 
-  // Send heartbeat on completion too
+  // Stop periodic heartbeat and update agent final status
   if (agentId) {
-    fetch(`${WORKER_API_BASE}/agents/${agentId}/heartbeat`, {
-      method: 'POST',
-      headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : {},
-    }).catch(() => {});
+    stopAgentHeartbeat(agentId);
+
+    // Determine if the process errored
+    const exitCode = await proc.exited;
+    if (exitCode !== 0 || (!fullText && stderrText.trim())) {
+      // Process errored — update agent status to "error"
+      const errorMsg = stderrText.trim().slice(0, 200) || `Claude process exited with code ${exitCode}`;
+      await updateAgentStatus(agentId, 'error', { current_task: errorMsg }, authToken);
+      console.log(`[AgentStatus] Agent ${agentId} marked as error: ${errorMsg.slice(0, 80)}`);
+    } else {
+      // Process completed successfully — update agent status to "complete"
+      await updateAgentStatus(agentId, 'complete', {}, authToken);
+      await sendAgentHeartbeat(agentId, { status: 'complete' }, authToken);
+      console.log(`[AgentStatus] Agent ${agentId} marked as complete`);
+    }
   }
 
   activeProcs.delete(conversationId);
@@ -929,6 +1083,16 @@ console.log('[Memory] Relevant memories will be injected into prompts via <obsid
 function shutdown() {
   console.log('\n[bridge] Shutting down...');
   obsidianSync?.stop();
+
+  // Stop all agent heartbeat intervals
+  for (const agentId of heartbeatIntervals.keys()) {
+    stopAgentHeartbeat(agentId);
+  }
+  console.log(`[AgentStatus] All heartbeat intervals cleared`);
+
+  // Stop RuFlow polling
+  stopRufloStatusPolling();
+
   for (const [id, proc] of activeProcs) {
     try { proc.kill(); } catch {}
     activeProcs.delete(id);
