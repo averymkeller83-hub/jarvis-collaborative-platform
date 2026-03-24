@@ -302,11 +302,11 @@ async function pollRufloAgentStatuses(authToken?: string): Promise<void> {
         status: mappedStatus,
         current_task: agent.task || agent.current_task || undefined,
       }, authToken);
-      console.log(`[AgentStatus] RuFlow agent ${agent.id}: ${mappedStatus}`);
+      console.log(`[Swarm] RuFlow agent ${agent.id}: ${mappedStatus}`);
     }
   } catch (err) {
     // ruflo may not be running — this is expected and non-fatal
-    console.log(`[AgentStatus] RuFlow status poll skipped: ${err}`);
+    console.log(`[Swarm] RuFlow status poll skipped: ${err}`);
   }
 }
 
@@ -316,7 +316,7 @@ function startRufloStatusPolling(authToken?: string): void {
   rufloStatusInterval = setInterval(() => {
     pollRufloAgentStatuses(authToken);
   }, RUFLO_POLL_INTERVAL_MS);
-  console.log(`[AgentStatus] Started RuFlow status polling (every ${RUFLO_POLL_INTERVAL_MS / 1000}s)`);
+  console.log(`[Swarm] Started RuFlow status polling (every ${RUFLO_POLL_INTERVAL_MS / 1000}s)`);
 }
 
 /** Stop polling RuFlow for agent statuses */
@@ -324,7 +324,7 @@ function stopRufloStatusPolling(): void {
   if (rufloStatusInterval) {
     clearInterval(rufloStatusInterval);
     rufloStatusInterval = null;
-    console.log(`[AgentStatus] Stopped RuFlow status polling`);
+    console.log(`[Swarm] Stopped RuFlow status polling`);
   }
 }
 
@@ -332,20 +332,36 @@ function stopRufloStatusPolling(): void {
 
 const RUFLO_BIN = process.env.RUFLO_BIN || `${process.env.HOME}/.npm-global/bin/ruflo`;
 
-async function handleSwarmStatus() {
+async function handleSwarmStatus(authToken?: string) {
   try {
     const proc = Bun.spawn([RUFLO_BIN, 'status', '--format', 'json'], {
       stdout: 'pipe',
       stderr: 'pipe',
-      env: cleanEnv,
+      env: { ...cleanEnv, CLAUDE_FLOW_MODE: 'v3' },
       cwd: PROJECT_ROOT,
     });
     const output = await new Response(proc.stdout).text();
     const errText = await new Response(proc.stderr).text();
     if (errText.trim()) {
-      console.log('[bridge] ruflo status stderr:', errText.slice(0, 200));
+      console.log('[Swarm] ruflo status stderr:', errText.slice(0, 200));
     }
-    wsSend(JSON.stringify({ type: 'swarm.status', data: JSON.parse(output || '{}') }));
+    const data = JSON.parse(output || '{}');
+
+    // Sync agent statuses from RuFlow to Worker API
+    const agents = data.agents || data.swarm?.agents || [];
+    const statusMap: Record<string, string> = {
+      running: 'working', active: 'working', idle: 'idle',
+      completed: 'complete', failed: 'error', error: 'error', stopped: 'terminated',
+    };
+    for (const agent of agents) {
+      if (!agent.id) continue;
+      const mappedStatus = statusMap[agent.status?.toLowerCase()] || agent.status;
+      await updateAgentStatus(agent.id, mappedStatus, {
+        current_task: agent.task || agent.current_task || undefined,
+      }, authToken);
+    }
+
+    wsSend(JSON.stringify({ type: 'swarm.status', data }));
   } catch (err) {
     wsSend(JSON.stringify({ type: 'swarm.status', data: null, error: String(err) }));
   }
@@ -355,6 +371,46 @@ async function handleSwarmStatus() {
 
 /** Track active swarm session ID */
 let activeSwarmSessionId: string | null = null;
+
+/** Track agent IDs spawned by the current swarm session */
+const swarmAgentIds: string[] = [];
+
+/** Register a swarm agent in the Worker API */
+async function registerSwarmAgent(
+  name: string,
+  role: string,
+  authToken?: string,
+): Promise<string | null> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    const res = await fetch(`${WORKER_API_BASE}/agents`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name,
+        task: `Swarm agent — role: ${role}`,
+        skills: ['swarm', role],
+      }),
+    });
+    const data = await res.json() as { id?: string };
+    if (data.id) {
+      swarmAgentIds.push(data.id);
+      console.log(`[Swarm] Registered agent ${data.id} (${name}, role=${role})`);
+      return data.id;
+    }
+  } catch (err) {
+    console.error(`[Swarm] Failed to register agent ${name}:`, err);
+  }
+  return null;
+}
+
+/** Update all tracked swarm agents to a given status */
+async function updateAllSwarmAgents(status: string, authToken?: string): Promise<void> {
+  for (const agentId of swarmAgentIds) {
+    await updateAgentStatus(agentId, status, undefined, authToken);
+  }
+}
 
 async function createSwarmSession(topology: string, maxAgents: number, authToken?: string): Promise<string> {
   const sessionId = `swarm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -366,9 +422,9 @@ async function createSwarmSession(topology: string, maxAgents: number, authToken
       headers,
       body: JSON.stringify({ id: sessionId, topology, max_agents: maxAgents }),
     });
-    console.log(`[bridge] Created swarm session ${sessionId}`);
+    console.log(`[Swarm] Created swarm session ${sessionId}`);
   } catch (err) {
-    console.error('[bridge] Failed to create swarm session:', err);
+    console.error('[Swarm] Failed to create swarm session:', err);
   }
   return sessionId;
 }
@@ -382,26 +438,42 @@ async function stopSwarmSession(sessionId: string, authToken?: string): Promise<
       headers,
       body: JSON.stringify({ status: 'stopped', stopped_at: new Date().toISOString() }),
     });
-    console.log(`[bridge] Stopped swarm session ${sessionId}`);
+    console.log(`[Swarm] Stopped swarm session ${sessionId}`);
   } catch (err) {
-    console.error('[bridge] Failed to stop swarm session:', err);
+    console.error('[Swarm] Failed to stop swarm session:', err);
   }
 }
 
 // ─── Handle Swarm Init ──────────────────────────────────────────────
 
-async function handleSwarmInit(topology: string, maxAgents: number, authToken?: string) {
-  console.log(`[bridge] Spawning ruflo swarm init (topology=${topology}, maxAgents=${maxAgents})`);
+async function handleSwarmInit(topology: string, maxAgents: number, task?: string, authToken?: string) {
+  console.log(`[Swarm] Spawning ruflo swarm init (topology=${topology}, maxAgents=${maxAgents}, task=${task || 'none'})`);
 
   // Create persistent session record
   const sessionId = await createSwarmSession(topology, maxAgents, authToken);
   activeSwarmSessionId = sessionId;
 
+  // Clear previously tracked swarm agents
+  swarmAgentIds.length = 0;
+
+  // Build command args with task description
+  const args = [RUFLO_BIN, 'swarm', 'init', '--topology', topology, '--max-agents', String(maxAgents), '--v3-mode'];
+  if (task) {
+    args.push('--task', task);
+  }
+
+  // Build env with required RuFlow v3 variables
+  const swarmEnv = {
+    ...cleanEnv,
+    CLAUDE_FLOW_MODE: 'v3',
+    CLAUDE_FLOW_HOOKS_ENABLED: 'true',
+  };
+
   try {
-    const proc = Bun.spawn([RUFLO_BIN, 'swarm', 'init', '--topology', topology, '--max-agents', String(maxAgents), '--v3-mode'], {
+    const proc = Bun.spawn(args, {
       stdout: 'pipe',
       stderr: 'pipe',
-      env: cleanEnv,
+      env: swarmEnv,
       cwd: PROJECT_ROOT,
     });
 
@@ -423,7 +495,7 @@ async function handleSwarmInit(topology: string, maxAgents: number, authToken?: 
         }
       }
     } catch (err) {
-      console.error('[bridge] swarm init stream error:', err);
+      console.error('[Swarm] swarm init stream error:', err);
     }
 
     if (buffer.trim()) {
@@ -432,8 +504,39 @@ async function handleSwarmInit(topology: string, maxAgents: number, authToken?: 
 
     const errText = await new Response(proc.stderr).text();
     if (errText.trim()) {
-      console.log('[bridge] ruflo swarm init stderr:', errText.slice(0, 200));
+      console.log('[Swarm] ruflo swarm init stderr:', errText.slice(0, 200));
     }
+
+    // Register agents in Worker API based on topology
+    const agentRoles = getAgentRolesForTopology(topology, maxAgents);
+    for (const { name, role } of agentRoles) {
+      const agentId = await registerSwarmAgent(name, role, authToken);
+      if (agentId) {
+        // Set initial status to "spawning" then "working"
+        await updateAgentStatus(agentId, 'working', { current_task: task || 'Swarm task' }, authToken);
+        logActivity({
+          activity_type: 'agent',
+          title: 'Swarm agent spawned',
+          severity: 'info',
+          description: `Agent ${name} (${role}) spawned in swarm session ${sessionId}`,
+          actor_type: 'system',
+          actor_name: 'Bridge',
+          agent_id: agentId,
+          metadata: { session_id: sessionId, role, topology },
+        }, authToken);
+      }
+    }
+
+    // Update session with actual agent count
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      await fetch(`${WORKER_API_BASE}/swarm/sessions/${sessionId}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ agent_count: swarmAgentIds.length }),
+      });
+    } catch {}
 
     // Start polling RuFlow for agent statuses now that swarm is running
     startRufloStatusPolling(authToken);
@@ -441,40 +544,106 @@ async function handleSwarmInit(topology: string, maxAgents: number, authToken?: 
       activity_type: 'system',
       title: 'Swarm started',
       severity: 'info',
-      description: `RuFlow swarm initialized (topology=${topology}, maxAgents=${maxAgents})`,
+      description: `RuFlow swarm initialized (topology=${topology}, maxAgents=${maxAgents}, agents=${swarmAgentIds.length})`,
       actor_type: 'system',
       actor_name: 'Bridge',
-      metadata: { session_id: sessionId, topology, max_agents: maxAgents },
+      metadata: { session_id: sessionId, topology, max_agents: maxAgents, task },
     }, authToken);
-    console.log(`[AgentStatus] Swarm session ${sessionId} initialized — RuFlow polling started`);
+    console.log(`[Swarm] Session ${sessionId} initialized — ${swarmAgentIds.length} agents registered, polling started`);
 
-    wsSend(JSON.stringify({ type: 'swarm.init.done', sessionId }));
+    wsSend(JSON.stringify({ type: 'swarm.init.done', sessionId, agentCount: swarmAgentIds.length }));
   } catch (err) {
     wsSend(JSON.stringify({ type: 'swarm.init.output', data: `Error: ${err}` }));
     wsSend(JSON.stringify({ type: 'swarm.init.done', error: String(err) }));
   }
 }
 
+/** Determine agent roles based on swarm topology */
+function getAgentRolesForTopology(topology: string, maxAgents: number): Array<{ name: string; role: string }> {
+  const agents: Array<{ name: string; role: string }> = [];
+  switch (topology) {
+    case 'star':
+      agents.push({ name: 'Coordinator', role: 'coordinator' });
+      for (let i = 1; i < maxAgents; i++) {
+        agents.push({ name: `Worker-${i}`, role: 'worker' });
+      }
+      break;
+    case 'mesh':
+      for (let i = 0; i < maxAgents; i++) {
+        agents.push({ name: `Node-${i + 1}`, role: 'mesh-node' });
+      }
+      break;
+    case 'hierarchical':
+    case 'hierarchical-mesh':
+      agents.push({ name: 'Queen', role: 'queen' });
+      const supervisors = Math.min(Math.floor(maxAgents / 3), 3);
+      for (let i = 0; i < supervisors; i++) {
+        agents.push({ name: `Supervisor-${i + 1}`, role: 'supervisor' });
+      }
+      const workers = maxAgents - 1 - supervisors;
+      for (let i = 0; i < workers; i++) {
+        agents.push({ name: `Worker-${i + 1}`, role: 'worker' });
+      }
+      break;
+    case 'ring':
+      for (let i = 0; i < maxAgents; i++) {
+        agents.push({ name: `Ring-${i + 1}`, role: 'ring-node' });
+      }
+      break;
+    default:
+      agents.push({ name: 'Coordinator', role: 'coordinator' });
+      for (let i = 1; i < maxAgents; i++) {
+        agents.push({ name: `Agent-${i}`, role: 'worker' });
+      }
+  }
+  return agents;
+}
+
 // ─── Handle Swarm Stop ──────────────────────────────────────────────
 
 async function handleSwarmStop(authToken?: string) {
-  console.log('[bridge] Spawning ruflo swarm stop');
+  console.log('[Swarm] Spawning ruflo swarm stop');
 
   // Stop RuFlow agent status polling
   stopRufloStatusPolling();
 
+  // Update all swarm agents to "terminated" status
+  await updateAllSwarmAgents('terminated', authToken);
+  for (const agentId of swarmAgentIds) {
+    logActivity({
+      activity_type: 'agent',
+      title: 'Swarm agent stopped',
+      severity: 'info',
+      description: `Agent ${agentId} stopped with swarm`,
+      actor_type: 'system',
+      actor_name: 'Bridge',
+      agent_id: agentId,
+    }, authToken);
+  }
+  const stoppedCount = swarmAgentIds.length;
+  swarmAgentIds.length = 0;
+
   // Stop persistent session record
   if (activeSwarmSessionId) {
     await stopSwarmSession(activeSwarmSessionId, authToken);
+    logActivity({
+      activity_type: 'system',
+      title: 'Swarm stopped',
+      severity: 'info',
+      description: `Swarm session stopped (${stoppedCount} agents terminated)`,
+      actor_type: 'system',
+      actor_name: 'Bridge',
+      metadata: { session_id: activeSwarmSessionId, agents_stopped: stoppedCount },
+    }, authToken);
     activeSwarmSessionId = null;
-    console.log(`[AgentStatus] Swarm stopped — RuFlow polling stopped`);
+    console.log(`[Swarm] Swarm stopped — ${stoppedCount} agents terminated, polling stopped`);
   }
 
   try {
     const proc = Bun.spawn([RUFLO_BIN, 'swarm', 'stop'], {
       stdout: 'pipe',
       stderr: 'pipe',
-      env: cleanEnv,
+      env: { ...cleanEnv, CLAUDE_FLOW_MODE: 'v3', CLAUDE_FLOW_HOOKS_ENABLED: 'true' },
       cwd: PROJECT_ROOT,
     });
 
@@ -496,7 +665,7 @@ async function handleSwarmStop(authToken?: string) {
         }
       }
     } catch (err) {
-      console.error('[bridge] swarm stop stream error:', err);
+      console.error('[Swarm] swarm stop stream error:', err);
     }
 
     if (buffer.trim()) {
@@ -505,7 +674,7 @@ async function handleSwarmStop(authToken?: string) {
 
     const errText = await new Response(proc.stderr).text();
     if (errText.trim()) {
-      console.log('[bridge] ruflo swarm stop stderr:', errText.slice(0, 200));
+      console.log('[Swarm] ruflo swarm stop stderr:', errText.slice(0, 200));
     }
 
     wsSend(JSON.stringify({ type: 'swarm.stop.done' }));
@@ -518,7 +687,7 @@ async function handleSwarmStop(authToken?: string) {
 // ─── Handle Swarm Init All (multi-project) ──────────────────────────
 
 async function handleSwarmInitAll(projects: Array<{ id: string; name: string; description?: string }>, authToken?: string) {
-  console.log(`[bridge] Launching swarms for ${projects.length} projects`);
+  console.log(`[Swarm] Launching swarms for ${projects.length} projects`);
   wsSend(JSON.stringify({ type: 'swarm.init.all.output', data: `Launching swarms for ${projects.length} projects...` }));
 
   for (const project of projects) {
@@ -539,7 +708,7 @@ async function handleSwarmInitAll(projects: Array<{ id: string; name: string; de
       ], {
         stdout: 'pipe',
         stderr: 'pipe',
-        env: cleanEnv,
+        env: { ...cleanEnv, CLAUDE_FLOW_MODE: 'v3', CLAUDE_FLOW_HOOKS_ENABLED: 'true' },
         cwd: PROJECT_ROOT,
       });
 
@@ -559,7 +728,7 @@ async function handleSwarmInitAll(projects: Array<{ id: string; name: string; de
   }
 
   wsSend(JSON.stringify({ type: 'swarm.init.all.done' }));
-  console.log('[bridge] All project swarms launched');
+  console.log('[Swarm] All project swarms launched');
 }
 
 // ─── Handle Deploy ───────────────────────────────────────────────────
@@ -1071,7 +1240,7 @@ Bun.serve({
 
       if (msg.type === 'swarm.status') {
         try {
-          await handleSwarmStatus();
+          await handleSwarmStatus(msg.authToken);
         } catch (err) {
           wsSend(JSON.stringify({ type: 'error', message: String(err) }));
         }
@@ -1079,7 +1248,8 @@ Bun.serve({
         try {
           const topology = msg.topology || 'hierarchical-mesh';
           const maxAgents = msg.maxAgents || 8;
-          await handleSwarmInit(topology, maxAgents, msg.authToken);
+          const task = (msg as any).task || undefined;
+          await handleSwarmInit(topology, maxAgents, task, msg.authToken);
         } catch (err) {
           wsSend(JSON.stringify({ type: 'error', message: String(err) }));
         }
