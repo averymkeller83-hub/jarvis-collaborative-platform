@@ -120,18 +120,42 @@ function StatCard({
   );
 }
 
+/** Check if an agent was spawned by a swarm (has 'swarm' in skills) */
+function isSwarmAgent(agent: Agent): boolean {
+  return agent.skills?.includes('swarm') ?? false;
+}
+
+/** Get the swarm role from an agent's skills (second skill after 'swarm') */
+function getSwarmRole(agent: Agent): string | null {
+  if (!agent.skills) return null;
+  const idx = agent.skills.indexOf('swarm');
+  if (idx === -1) return null;
+  // The role is the other skill besides 'swarm'
+  return agent.skills.find((s) => s !== 'swarm') || null;
+}
+
 // Agent row with progress bar
 function AgentStatusItem({ agent }: { agent: Agent }) {
   const progress = agent.total_tasks > 0 ? (agent.completed_tasks / agent.total_tasks) * 100 : 0;
   const displayStatus = agent.effective_status || agent.status;
+  const swarm = isSwarmAgent(agent);
+  const role = getSwarmRole(agent);
 
   return (
     <div className="flex items-center gap-3 p-3 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] transition-colors">
       <StatusIndicator status={displayStatus} pulse={displayStatus === 'working'} />
       <div className="flex-1 min-w-0">
         <div className="flex items-center justify-between">
-          <p className="text-sm font-medium text-white truncate">{agent.name}</p>
-          <span className="text-xs text-white/40">{formatRelativeTime(agent.last_heartbeat_at || agent.spawned_at)}</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <p className="text-sm font-medium text-white truncate">{agent.name}</p>
+            {swarm && (
+              <span className="flex-shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 rounded-md">
+                <Network className="w-2.5 h-2.5" />
+                {role || 'Swarm'}
+              </span>
+            )}
+          </div>
+          <span className="text-xs text-white/40 flex-shrink-0">{formatRelativeTime(agent.last_heartbeat_at || agent.spawned_at)}</span>
         </div>
         <p className="text-xs text-white/50 truncate">
           {displayStatus === 'stale' ? 'No heartbeat — possibly disconnected' : (agent.current_task || 'No active task')}
@@ -383,6 +407,35 @@ export function Dashboard() {
               </motion.div>
             )}
           </div>
+
+          {/* Swarm Active Banner */}
+          {bridge.swarmStatusUpdate?.active && (
+            <motion.div variants={item}>
+              <div
+                className="flex items-center justify-between p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/20 cursor-pointer hover:bg-indigo-500/15 transition-colors"
+                onClick={() => navigate('/swarm')}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="p-2 rounded-lg bg-indigo-500/20">
+                    <Network className="w-5 h-5 text-indigo-400" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-indigo-300">Swarm Active</span>
+                      <span className="w-2 h-2 rounded-full bg-indigo-400 animate-pulse" />
+                    </div>
+                    <p className="text-xs text-indigo-300/60 mt-0.5">
+                      {bridge.swarmStatusUpdate.topology && `${bridge.swarmStatusUpdate.topology} topology · `}
+                      {bridge.swarmStatusUpdate.agents?.length || 0} agent{(bridge.swarmStatusUpdate.agents?.length || 0) !== 1 ? 's' : ''} running
+                    </p>
+                  </div>
+                </div>
+                <GlassButton variant="ghost" size="sm" onClick={() => navigate('/swarm')}>
+                  View Swarm <ArrowRight className="w-3.5 h-3.5" />
+                </GlassButton>
+              </div>
+            </motion.div>
+          )}
 
           {/* Quick Actions */}
           <motion.div variants={item} className="grid grid-cols-2 md:grid-cols-5 gap-3">

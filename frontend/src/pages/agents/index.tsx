@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { Bot, Plus, Play, Pause, Square, MessageSquare, X, Pencil, Brain, Trash2, Save, Zap, AlertTriangle, RefreshCw, Clock, ChevronRight, ArrowLeft, Activity } from 'lucide-react';
+import { Bot, Plus, Play, Pause, Square, MessageSquare, X, Pencil, Brain, Trash2, Save, Zap, AlertTriangle, RefreshCw, Clock, ChevronRight, ArrowLeft, Activity, Network } from 'lucide-react';
 import { GlassCard, GlassButton, SearchInput, EmptyState, StatusIndicator, LoadingSpinner } from '@/components/common';
 import { Header } from '@/components/layout';
 import { getAgents, sendAgentSignal, spawnAgent, updateAgent, getAgentMemories, updateAgentMemory, deleteAgentMemory, getUsageByAgent, getAgentUsage, purgeStaleAgents } from '@/lib/api';
@@ -21,6 +21,19 @@ function formatTokens(n: number): string {
 /** Resolve the display status: use effective_status from API if present, otherwise raw status */
 function resolveStatus(agent: Agent): string {
   return agent.effective_status || agent.status;
+}
+
+/** Check if an agent was spawned by a swarm (has 'swarm' in skills) */
+function isSwarmAgent(agent: Agent): boolean {
+  return agent.skills?.includes('swarm') ?? false;
+}
+
+/** Get the swarm role from an agent's skills */
+function getSwarmRole(agent: Agent): string | null {
+  if (!agent.skills) return null;
+  const idx = agent.skills.indexOf('swarm');
+  if (idx === -1) return null;
+  return agent.skills.find((s) => s !== 'swarm') || null;
 }
 
 // ─── Agent Modal (Spawn / Edit) ──────────────────────────────────────
@@ -333,6 +346,9 @@ function AgentDetailView({ agent, onBack, onEdit, onChat }: {
     ? Math.round((agent.completed_tasks / agent.total_tasks) * 100)
     : 0;
 
+  const isSwarm = isSwarmAgent(agent);
+  const swarmRole = getSwarmRole(agent);
+
   return (
     <div className="max-w-4xl mx-auto">
       {/* Back button + header */}
@@ -344,11 +360,19 @@ function AgentDetailView({ agent, onBack, onEdit, onChat }: {
       <GlassCard className="p-6 mb-6">
         <div className="flex items-start justify-between">
           <div className="flex items-center gap-4">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center">
-              <Bot className="w-7 h-7 text-white" />
+            <div className={`w-14 h-14 rounded-2xl flex items-center justify-center ${isSwarm ? 'bg-gradient-to-br from-indigo-500 to-purple-500' : 'bg-gradient-to-br from-purple-500 to-pink-500'}`}>
+              {isSwarm ? <Network className="w-7 h-7 text-white" /> : <Bot className="w-7 h-7 text-white" />}
             </div>
             <div>
-              <h2 className="text-xl font-bold text-white">{agent.name}</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-xl font-bold text-white">{agent.name}</h2>
+                {isSwarm && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 rounded-lg">
+                    <Network className="w-3 h-3" />
+                    Swarm{swarmRole ? ` · ${swarmRole}` : ''}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-white/40 font-mono">{agent.id} &middot; {agent.session_key}</p>
             </div>
           </div>
@@ -554,12 +578,15 @@ function AgentCard({ agent, onSelect, onEdit, onChat, tokenUsage }: {
     ? Math.round((agent.completed_tasks / agent.total_tasks) * 100)
     : 0;
 
+  const swarm = isSwarmAgent(agent);
+  const swarmRole = getSwarmRole(agent);
+
   return (
     <GlassCard className="p-5 cursor-pointer hover:bg-white/[0.04] transition-colors" onClick={() => onSelect(agent)}>
       <div className="flex items-start justify-between mb-4">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center">
-            <Bot className="w-5 h-5 text-white" />
+          <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${swarm ? 'bg-gradient-to-br from-indigo-500 to-purple-500' : 'bg-gradient-to-br from-purple-500 to-pink-500'}`}>
+            {swarm ? <Network className="w-5 h-5 text-white" /> : <Bot className="w-5 h-5 text-white" />}
           </div>
           <div>
             <h3 className="font-semibold text-white">{agent.name}</h3>
@@ -567,6 +594,12 @@ function AgentCard({ agent, onSelect, onEdit, onChat, tokenUsage }: {
           </div>
         </div>
         <div className="flex items-center gap-2">
+          {swarm && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 rounded-md">
+              <Network className="w-2.5 h-2.5" />
+              Swarm{swarmRole ? ` · ${swarmRole}` : ''}
+            </span>
+          )}
           {agent.is_stale ? (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/20 rounded-md">
               <AlertTriangle className="w-3 h-3" />
