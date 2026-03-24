@@ -8,6 +8,8 @@
  */
 
 import { ObsidianSync } from './obsidian-sync';
+import { saveExchange, extractAndSaveMemories } from './conversation-memory';
+import { getRelevantMemories } from './memory-retrieval';
 
 const PORT = 18790;
 const CLAUDE_BIN = process.env.CLAUDE_BIN || `${process.env.HOME}/.local/bin/claude`;
@@ -539,13 +541,25 @@ async function handleChatMessage(msg: IncomingMessage) {
     }
   }
 
+  // Retrieve relevant Obsidian memories for this message
+  let obsidianMemoryBlock = '';
+  try {
+    const relevantMemories = getRelevantMemories(message, 5);
+    if (relevantMemories) {
+      obsidianMemoryBlock = `\n\n<obsidian_memory>\n${relevantMemories}\n</obsidian_memory>`;
+      console.log(`[Memory] Injected Obsidian memory context for ${conversationId}`);
+    }
+  } catch (err) {
+    console.error(`[Memory] Failed to retrieve memories for ${conversationId}:`, err);
+  }
+
   // Build claude args
   const args = [CLAUDE_BIN, '-p', message, '--output-format', 'stream-json', '--verbose'];
 
   // Add system prompt if available for this conversation (with memories + vault knowledge + extraction instruction)
   const baseSystemPrompt = systemPromptMap.get(conversationId) || '';
   const vaultContext = obsidianSync?.getCachedKnowledge() || '';
-  const enhancedSystemPrompt = baseSystemPrompt + memoriesBlock + vaultContext + (agentId ? MEMORY_EXTRACTION_INSTRUCTION : '');
+  const enhancedSystemPrompt = baseSystemPrompt + memoriesBlock + obsidianMemoryBlock + vaultContext + MEMORY_EXTRACTION_INSTRUCTION;
   if (enhancedSystemPrompt.trim()) {
     args.push('--system-prompt', enhancedSystemPrompt);
   }
@@ -688,16 +702,30 @@ async function handleChatMessage(msg: IncomingMessage) {
   }
 
   // Extract memory tags before signalling completion
-  if (agentId && fullText) {
+  if (fullText) {
+    const rawFullText = fullText; // preserve original for Obsidian extraction
     const { cleanText, memories: extracted } = extractMemoryTags(fullText);
     if (extracted.length > 0) {
-      console.log(`[bridge] Extracted ${extracted.length} memories from response`);
+      console.log(`[Memory] Extracted ${extracted.length} memories from response`);
       // Send content_replace so frontend shows clean text (without memory tags)
       fullText = cleanText;
       wsSend(JSON.stringify({ type: 'content_replace', text: cleanText }));
-      // Fire-and-forget: save each extracted memory
+      // Notify frontend about saved memories
       for (const mem of extracted) {
-        saveAgentMemory(agentId, mem.key, mem.content, authToken);
+        wsSend(JSON.stringify({ type: 'memory_saved', key: mem.key }));
+      }
+      // Save to Worker API (agent memories) if agentId is present
+      if (agentId) {
+        for (const mem of extracted) {
+          saveAgentMemory(agentId, mem.key, mem.content, authToken);
+        }
+      }
+      // Save to Obsidian Vault Knowledge/ files
+      try {
+        extractAndSaveMemories(rawFullText);
+        console.log(`[Memory] Saved ${extracted.length} memories to Obsidian vault`);
+      } catch (err) {
+        console.error('[Memory] Failed to save memories to Obsidian vault:', err);
       }
     }
   }
@@ -731,6 +759,22 @@ async function handleChatMessage(msg: IncomingMessage) {
   // Persist assistant response (clean text, without memory tags)
   if (fullText) {
     persistMessage(conversationId, 'assistant', fullText, authToken);
+
+    // Save exchange to Obsidian Vault Conversations/
+    try {
+      saveExchange(conversationId, message, fullText);
+      console.log(`[Memory] Saved conversation exchange to Obsidian vault for ${conversationId}`);
+    } catch (err) {
+      console.error(`[Memory] Failed to save exchange to Obsidian vault:`, err);
+    }
+
+    // Send memory context to frontend for "JARVIS remembers..." display
+    try {
+      const memoryContext = getRelevantMemories(message, 3);
+      if (memoryContext) {
+        wsSend(JSON.stringify({ type: 'memory_context', context: memoryContext }));
+      }
+    } catch {}
   }
 
   // Read stderr for debugging
@@ -874,6 +918,12 @@ async function initObsidianSync() {
 }
 
 initObsidianSync();
+
+// ─── Memory System ──────────────────────────────────────────────────
+
+console.log('[Memory] ConversationMemory and MemoryRetrieval modules initialized');
+console.log('[Memory] Conversation exchanges will be saved to Obsidian Vault');
+console.log('[Memory] Relevant memories will be injected into prompts via <obsidian_memory> blocks');
 
 // Cleanup
 function shutdown() {
