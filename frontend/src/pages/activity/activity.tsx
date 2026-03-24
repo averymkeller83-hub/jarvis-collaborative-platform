@@ -1,8 +1,9 @@
 import { useState, useMemo, type ElementType } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
 import {
   Info, CheckCircle2, AlertTriangle, XCircle, AlertOctagon,
-  ChevronDown, ChevronRight, Bot, User, Monitor,
+  ChevronDown, ChevronRight, Bot, User, Monitor, Search,
   Activity as ActivityIcon,
 } from 'lucide-react';
 import { GlassPanel, SearchInput, EmptyState, LoadingSpinner } from '@/components/common';
@@ -21,6 +22,14 @@ const severityConfig: Record<string, { icon: ElementType; color: string; label: 
 };
 
 const severityKeys = ['all', 'info', 'success', 'warning', 'error', 'critical'] as const;
+
+// ─── Activity type config ────────────────────────────────────────────
+const typeConfig: Record<string, { icon: ElementType; label: string }> = {
+  agent:    { icon: Bot,     label: 'Agent' },
+  system:   { icon: Monitor, label: 'System' },
+  user:     { icon: User,    label: 'User' },
+  research: { icon: Search,  label: 'Research' },
+};
 
 // ─── Actor badge config ─────────────────────────────────────────────
 const actorConfig: Record<string, { icon: ElementType; bg: string; text: string }> = {
@@ -74,12 +83,14 @@ function DateSeparator({ label }: { label: string }) {
 // ─── ActivityRow ────────────────────────────────────────────────────
 function ActivityRow({ activity }: { activity: ActivityType }) {
   const [expanded, setExpanded] = useState(false);
+  const navigate = useNavigate();
   const config = severityConfig[activity.severity] || severityConfig.info;
   const actor = actorConfig[activity.actor_type] || actorConfig.system;
   const SevIcon = config.icon;
   const ActorIcon = actor.icon;
   const hasMetadata = activity.metadata && Object.keys(activity.metadata).length > 0;
-  const isExpandable = hasMetadata || (activity.description && activity.description.length > 80);
+  const hasLinks = activity.agent_id || activity.project_id;
+  const isExpandable = hasMetadata || hasLinks || (activity.description && activity.description.length > 80);
 
   return (
     <div
@@ -102,6 +113,10 @@ function ActivityRow({ activity }: { activity: ActivityType }) {
         {/* Content */}
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
+            {typeConfig[activity.activity_type] && (() => {
+              const TypeBadgeIcon = typeConfig[activity.activity_type].icon;
+              return <TypeBadgeIcon className="w-3 h-3 text-white/30 flex-shrink-0" />;
+            })()}
             <p className="text-sm font-medium text-white truncate">{activity.title}</p>
             {activity.requires_action && !activity.action_taken && (
               <span className="w-2 h-2 rounded-full bg-orange-400 flex-shrink-0" title="Requires action" />
@@ -154,6 +169,26 @@ function ActivityRow({ activity }: { activity: ActivityType }) {
               ))}
             </div>
           )}
+          {hasLinks && (
+            <div className="flex items-center gap-2 flex-wrap">
+              {activity.agent_id && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); navigate('/agents'); }}
+                  className="text-xs text-blue-400 hover:text-blue-300 underline underline-offset-2"
+                >
+                  View Agent
+                </button>
+              )}
+              {activity.project_id && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); navigate(`/projects/${activity.project_id}`); }}
+                  className="text-xs text-blue-400 hover:text-blue-300 underline underline-offset-2"
+                >
+                  View Project
+                </button>
+              )}
+            </div>
+          )}
           <div className="flex items-center gap-3 text-xs text-white/30">
             <span>Type: {activity.activity_type}</span>
             <span>Severity: {config.label}</span>
@@ -169,11 +204,12 @@ function ActivityRow({ activity }: { activity: ActivityType }) {
 // ─── Main Page ──────────────────────────────────────────────────────
 export function Activity() {
   const [severityFilter, setSeverityFilter] = useState<string>('all');
+  const [typeFilter, setTypeFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
 
   const { data, isLoading } = useQuery({
-    queryKey: ['activities'],
-    queryFn: () => getActivities({ limit: 200 }),
+    queryKey: ['activities', typeFilter !== 'all' ? typeFilter : undefined],
+    queryFn: () => getActivities({ limit: 200, type: typeFilter !== 'all' ? typeFilter : undefined }),
     refetchInterval: 10_000,
   });
 
@@ -187,6 +223,26 @@ export function Activity() {
     }
     return counts;
   }, [activities]);
+
+  // Type counts for type filter badges
+  const typeCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: activities.length };
+    for (const a of activities) {
+      counts[a.activity_type] = (counts[a.activity_type] || 0) + 1;
+    }
+    return counts;
+  }, [activities]);
+
+  // Available type keys (only show types that have activities, or all if type filter is 'all')
+  const typeKeys = useMemo(() => {
+    const keys = ['all'];
+    for (const key of Object.keys(typeConfig)) {
+      if (typeFilter === 'all' ? (typeCounts[key] || 0) > 0 : true) {
+        keys.push(key);
+      }
+    }
+    return keys;
+  }, [typeCounts, typeFilter]);
 
   // Filtered activities
   const filtered = useMemo(() => {
@@ -221,19 +277,20 @@ export function Activity() {
           </div>
 
           {/* Filter bar */}
-          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
-            {/* Severity chips */}
+          <div className="flex flex-col gap-3">
+            {/* Type filter chips */}
             <div className="flex items-center gap-1.5 flex-wrap">
-              {severityKeys.map((key) => {
+              <span className="text-xs text-white/35 mr-1">Type:</span>
+              {typeKeys.map((key) => {
                 const isAll = key === 'all';
-                const active = severityFilter === key;
-                const config = isAll ? null : severityConfig[key];
-                const count = severityCounts[key] || 0;
+                const active = typeFilter === key;
+                const tc = isAll ? null : typeConfig[key];
+                const TypeIcon = tc?.icon;
 
                 return (
                   <button
                     key={key}
-                    onClick={() => setSeverityFilter(key)}
+                    onClick={() => setTypeFilter(key)}
                     className={cn(
                       'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all',
                       active
@@ -241,35 +298,64 @@ export function Activity() {
                         : 'bg-white/[0.04] text-white/50 border border-transparent hover:bg-white/[0.08] hover:text-white/70',
                     )}
                   >
-                    {config && (
-                      <config.icon
-                        className="w-3.5 h-3.5"
-                        style={{ color: active ? config.color : undefined }}
-                      />
-                    )}
-                    <span>{isAll ? 'All' : config!.label}</span>
-                    {count > 0 && (
-                      <span
-                        className={cn(
-                          'px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none',
-                          active ? 'bg-white/[0.15] text-white' : 'bg-white/[0.06] text-white/40',
-                        )}
-                      >
-                        {count}
-                      </span>
-                    )}
+                    {TypeIcon && <TypeIcon className="w-3.5 h-3.5" />}
+                    <span>{isAll ? 'All' : tc!.label}</span>
                   </button>
                 );
               })}
             </div>
 
-            {/* Search */}
-            <SearchInput
-              value={search}
-              onChange={setSearch}
-              placeholder="Search activities..."
-              className="w-full sm:w-64 sm:ml-auto"
-            />
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
+              {/* Severity chips */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs text-white/35 mr-1">Severity:</span>
+                {severityKeys.map((key) => {
+                  const isAll = key === 'all';
+                  const active = severityFilter === key;
+                  const config = isAll ? null : severityConfig[key];
+                  const count = severityCounts[key] || 0;
+
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => setSeverityFilter(key)}
+                      className={cn(
+                        'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all',
+                        active
+                          ? 'bg-white/[0.12] text-white border border-white/[0.15]'
+                          : 'bg-white/[0.04] text-white/50 border border-transparent hover:bg-white/[0.08] hover:text-white/70',
+                      )}
+                    >
+                      {config && (
+                        <config.icon
+                          className="w-3.5 h-3.5"
+                          style={{ color: active ? config.color : undefined }}
+                        />
+                      )}
+                      <span>{isAll ? 'All' : config!.label}</span>
+                      {count > 0 && (
+                        <span
+                          className={cn(
+                            'px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none',
+                            active ? 'bg-white/[0.15] text-white' : 'bg-white/[0.06] text-white/40',
+                          )}
+                        >
+                          {count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Search */}
+              <SearchInput
+                value={search}
+                onChange={setSearch}
+                placeholder="Search activities..."
+                className="w-full sm:w-64 sm:ml-auto"
+              />
+            </div>
           </div>
 
           {/* Activity list */}

@@ -181,6 +181,21 @@ export async function getActivities(filters?: { projectId?: string; agentId?: st
   return request(`/activities${qs ? `?${qs}` : ''}`);
 }
 
+export async function postActivity(activity: {
+  activity_type: string;
+  title: string;
+  severity?: string;
+  description?: string;
+  actor_type?: string;
+  actor_id?: string;
+  actor_name?: string;
+  project_id?: string;
+  agent_id?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<{ id: string; timestamp: string }> {
+  return request('/activities', { method: 'POST', body: JSON.stringify(activity) });
+}
+
 export async function getRecentActivities(minutes?: number): Promise<Activity[]> {
   const qs = minutes ? `?minutes=${minutes}` : '';
   return request(`/activities/recent${qs}`);

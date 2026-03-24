@@ -161,6 +161,38 @@ When you learn something important about the user, their preferences, or key fac
 <memory key="short_key_name">content to remember</memory>
 You can output multiple memory tags. They will be saved automatically and not shown to the user. Use descriptive snake_case keys. Only save genuinely useful, stable information — not transient details.`;
 
+// ─── Activity Logging ────────────────────────────────────────────────
+
+/** Log an activity event to the Worker API */
+async function logActivity(
+  activity: {
+    activity_type: string;
+    title: string;
+    severity?: string;
+    description?: string;
+    actor_type?: string;
+    actor_id?: string;
+    actor_name?: string;
+    project_id?: string;
+    agent_id?: string;
+    metadata?: Record<string, unknown>;
+  },
+  authToken?: string,
+): Promise<void> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    await fetch(`${WORKER_API_BASE}/activities`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(activity),
+    });
+    console.log(`[Activity] Logged: ${activity.activity_type} — ${activity.title}`);
+  } catch (err) {
+    console.error(`[Activity] Failed to log activity:`, err);
+  }
+}
+
 // ─── Agent Status Helpers ────────────────────────────────────────────
 
 /** Send a heartbeat for an agent */
@@ -405,6 +437,15 @@ async function handleSwarmInit(topology: string, maxAgents: number, authToken?: 
 
     // Start polling RuFlow for agent statuses now that swarm is running
     startRufloStatusPolling(authToken);
+    logActivity({
+      activity_type: 'system',
+      title: 'Swarm started',
+      severity: 'info',
+      description: `RuFlow swarm initialized (topology=${topology}, maxAgents=${maxAgents})`,
+      actor_type: 'system',
+      actor_name: 'Bridge',
+      metadata: { session_id: sessionId, topology, max_agents: maxAgents },
+    }, authToken);
     console.log(`[AgentStatus] Swarm session ${sessionId} initialized — RuFlow polling started`);
 
     wsSend(JSON.stringify({ type: 'swarm.init.done', sessionId }));
@@ -562,6 +603,17 @@ async function handleDeploy() {
   }
 
   wsSend(JSON.stringify({ type: 'deploy.output', data: '✓ All deployed successfully!' }));
+
+  // Log deploy activity
+  const deployToken = process.env.JARVIS_AUTH_TOKEN || await getAutoLoginToken();
+  logActivity({
+    activity_type: 'system',
+    title: 'Deploy triggered',
+    severity: 'success',
+    description: 'Full deploy completed: DB migration, worker, frontend build & deploy',
+    actor_type: 'system',
+    actor_name: 'Bridge',
+  }, deployToken || undefined);
 
   // Auto-spawn RuFlow swarm to build the latest research item
   wsSend(JSON.stringify({ type: 'deploy.output', data: '→ Fetching latest research session...' }));
@@ -730,6 +782,16 @@ async function handleChatMessage(msg: IncomingMessage) {
   if (agentId) {
     await sendAgentHeartbeat(agentId, { status: 'working', current_task: message.slice(0, 200) }, authToken);
     startAgentHeartbeat(agentId, authToken);
+    logActivity({
+      activity_type: 'agent',
+      title: 'Agent spawned',
+      severity: 'info',
+      description: `Agent ${agentId} started working: ${message.slice(0, 100)}`,
+      actor_type: 'system',
+      actor_name: 'Bridge',
+      agent_id: agentId,
+      metadata: { conversation_id: conversationId },
+    }, authToken);
     console.log(`[AgentStatus] Agent ${agentId} marked as working for conversation ${conversationId}`);
   }
 
@@ -869,6 +931,17 @@ async function handleChatMessage(msg: IncomingMessage) {
       } catch (err) {
         console.error('[Memory] Failed to save memories to Obsidian vault:', err);
       }
+      // Log memory save activity
+      logActivity({
+        activity_type: 'agent',
+        title: 'Memory saved',
+        severity: 'info',
+        description: `Saved ${extracted.length} memory entries: ${extracted.map(m => m.key).join(', ')}`,
+        actor_type: agentId ? 'agent' : 'system',
+        actor_name: agentId || 'Bridge',
+        agent_id: agentId,
+        metadata: { memory_keys: extracted.map(m => m.key), conversation_id: conversationId },
+      }, authToken);
     }
   }
 
@@ -938,11 +1011,31 @@ async function handleChatMessage(msg: IncomingMessage) {
       // Process errored — update agent status to "error"
       const errorMsg = stderrText.trim().slice(0, 200) || `Claude process exited with code ${exitCode}`;
       await updateAgentStatus(agentId, 'error', { current_task: errorMsg }, authToken);
+      logActivity({
+        activity_type: 'agent',
+        title: 'Agent error',
+        severity: 'error',
+        description: `Agent ${agentId} encountered an error: ${errorMsg.slice(0, 150)}`,
+        actor_type: 'agent',
+        actor_name: agentId,
+        agent_id: agentId,
+        metadata: { conversation_id: conversationId, exit_code: exitCode },
+      }, authToken);
       console.log(`[AgentStatus] Agent ${agentId} marked as error: ${errorMsg.slice(0, 80)}`);
     } else {
       // Process completed successfully — update agent status to "complete"
       await updateAgentStatus(agentId, 'complete', {}, authToken);
       await sendAgentHeartbeat(agentId, { status: 'complete' }, authToken);
+      logActivity({
+        activity_type: 'agent',
+        title: 'Agent completed',
+        severity: 'success',
+        description: `Agent ${agentId} completed task successfully (${fullText.length} chars output)`,
+        actor_type: 'agent',
+        actor_name: agentId,
+        agent_id: agentId,
+        metadata: { conversation_id: conversationId, output_length: fullText.length },
+      }, authToken);
       console.log(`[AgentStatus] Agent ${agentId} marked as complete`);
     }
   }

@@ -34,6 +34,51 @@ activityRoutes.get('/', async (c) => {
   return c.json({ activities, total: countResult?.total || 0 });
 });
 
+// POST /api/activities — create a new activity
+activityRoutes.post('/', async (c) => {
+  const body = await c.req.json<{
+    activity_type: string;
+    severity?: string;
+    title: string;
+    description?: string;
+    actor_type?: string;
+    actor_id?: string;
+    actor_name?: string;
+    project_id?: string;
+    agent_id?: string;
+    metadata?: Record<string, unknown>;
+    requires_action?: boolean;
+  }>();
+
+  if (!body.title || !body.activity_type) {
+    return c.json({ error: 'title and activity_type are required' }, 400);
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  await c.env.DB.prepare(
+    `INSERT INTO activities (id, activity_type, severity, title, description, actor_type, actor_id, actor_name, project_id, agent_id, timestamp, metadata, requires_action)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(
+    id,
+    body.activity_type,
+    body.severity || 'info',
+    body.title,
+    body.description || '',
+    body.actor_type || 'system',
+    body.actor_id || null,
+    body.actor_name || 'System',
+    body.project_id || null,
+    body.agent_id || null,
+    now,
+    JSON.stringify(body.metadata || {}),
+    body.requires_action ? 1 : 0,
+  ).run();
+
+  return c.json({ id, timestamp: now }, 201);
+});
+
 // GET /api/activities/recent
 activityRoutes.get('/recent', async (c) => {
   const minutes = parseInt(c.req.query('minutes') || '60');
