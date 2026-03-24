@@ -1,12 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Mic, MicOff, Send, Volume2, VolumeX, Loader2, Radio, ChevronDown } from 'lucide-react';
+import { Mic, MicOff, Send, Volume2, VolumeX, Loader2, Radio, ChevronDown, Brain, ChevronRight } from 'lucide-react';
 import { useClaudeBridge } from '@/lib/use-claude-bridge';
 import { useSpeech } from '@/lib/use-speech';
 import { useFishTTS } from '@/lib/use-fish-tts';
 import { NOVA_VOICE_PROMPT } from '@/lib/constants';
 import { getConversations, getConversation, createConversation } from '@/lib/api';
 import { Header } from '@/components/layout';
+import { toast } from '@/lib/use-toast';
 import type { Conversation, Message } from '@/types';
 
 interface VoiceMessage {
@@ -28,6 +29,7 @@ export function Voice() {
   const [handsFree, setHandsFree] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [showConvSwitcher, setShowConvSwitcher] = useState(false);
+  const [showMemoryContext, setShowMemoryContext] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const assistantIdRef = useRef<string | null>(null);
@@ -36,6 +38,13 @@ export function Voice() {
 
   // Keep ref in sync so callbacks see latest value
   useEffect(() => { handsFreeRef.current = handsFree; }, [handsFree]);
+
+  // Flash toast when JARVIS saves a new memory
+  useEffect(() => {
+    if (bridge.memorySaved) {
+      toast.success('Memory saved', bridge.memorySaved.key || 'New memory stored');
+    }
+  }, [bridge.memorySaved]);
 
   // Load conversations on mount — auto-select most recent, fallback to creating one
   useEffect(() => {
@@ -262,6 +271,13 @@ export function Voice() {
             )}
           </div>
           <div className="flex items-center gap-1">
+            {isConnected && (
+              <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-[10px] text-emerald-400/70">
+                <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_4px_rgba(52,211,153,0.5)]" />
+                <Brain className="w-3 h-3" />
+                <span>Memory Active</span>
+              </div>
+            )}
             <button
               onClick={handleHandsFreeToggle}
               className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs transition-colors ${
@@ -329,6 +345,37 @@ export function Voice() {
               <div className="max-w-[80%] rounded-2xl px-4 py-2.5 text-sm italic text-white/30 bg-blue-500/10 border border-blue-500/10">
                 {speech.interimTranscript}
               </div>
+            </div>
+          )}
+
+          {/* JARVIS remembers... collapsible memory context */}
+          {bridge.memoryContext && (
+            <div className="mt-4 rounded-xl border border-white/[0.06] backdrop-blur-[20px] bg-white/[0.03]">
+              <button
+                onClick={() => setShowMemoryContext((v) => !v)}
+                className="flex items-center gap-2 w-full px-4 py-2.5 text-xs text-white/40 hover:text-white/60 transition-colors"
+              >
+                <motion.div animate={{ rotate: showMemoryContext ? 90 : 0 }} transition={{ duration: 0.15 }}>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </motion.div>
+                <Brain className="w-3.5 h-3.5" />
+                <span>JARVIS remembers...</span>
+              </button>
+              <AnimatePresence>
+                {showMemoryContext && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className="overflow-hidden"
+                  >
+                    <div className="px-4 pb-3 text-xs text-white/30 leading-relaxed whitespace-pre-wrap border-t border-white/[0.04] pt-2">
+                      {bridge.memoryContext}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           )}
         </div>

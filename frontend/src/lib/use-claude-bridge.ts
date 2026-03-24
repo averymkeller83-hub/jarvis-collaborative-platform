@@ -6,11 +6,23 @@ type Status = 'disconnected' | 'connecting' | 'connected';
 export interface UseClaudeBridgeReturn {
   isAvailable: boolean;
   status: Status;
-  sendMessage: (conversationId: string, message: string, systemPrompt?: string, teamsEnabled?: boolean, agentId?: string) => void;
+  sendMessage: (conversationId: string, message: string, systemPrompt?: string, teamsEnabled?: boolean, agentId?: string, rufloEnabled?: boolean) => void;
+  sendSwarmCommand: (type: string, params?: Record<string, unknown>) => void;
   streamingText: string;
   isStreaming: boolean;
   error: string | null;
   retry: () => void;
+  swarmStatus: Record<string, unknown> | null;
+  swarmLogs: string[];
+  clearSwarmLogs: () => void;
+  swarmInitializing: boolean;
+  swarmStopping: boolean;
+  deploying: boolean;
+  deployLogs: string[];
+  startDeploy: () => void;
+  clearDeployLogs: () => void;
+  memoryContext: string | null;
+  memorySaved: { key: string; value: string } | null;
 }
 
 export function useClaudeBridge(): UseClaudeBridgeReturn {
@@ -18,8 +30,32 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   const [streamingText, setStreamingText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [swarmStatus, setSwarmStatus] = useState<Record<string, unknown> | null>(null);
+  const [swarmLogs, setSwarmLogs] = useState<string[]>([]);
+  const [swarmInitializing, setSwarmInitializing] = useState(false);
+  const [swarmStopping, setSwarmStopping] = useState(false);
+  const [deploying, setDeploying] = useState(false);
+  const [deployLogs, setDeployLogs] = useState<string[]>([]);
+  const [memoryContext, setMemoryContext] = useState<string | null>(null);
+  const [memorySaved, setMemorySaved] = useState<{ key: string; value: string } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Safety: reset streaming state if no activity for 30s
+  const resetStreamingTimeout = useCallback(() => {
+    if (streamingTimeoutRef.current) clearTimeout(streamingTimeoutRef.current);
+    streamingTimeoutRef.current = setTimeout(() => {
+      setIsStreaming(false);
+    }, 30000);
+  }, []);
+
+  const clearStreamingTimeout = useCallback(() => {
+    if (streamingTimeoutRef.current) {
+      clearTimeout(streamingTimeoutRef.current);
+      streamingTimeoutRef.current = null;
+    }
+  }, []);
 
   const cleanup = useCallback(() => {
     if (reconnectTimerRef.current) {
@@ -69,6 +105,7 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
 
       if (data.type === 'content_delta' && data.text) {
         setStreamingText((prev) => prev + data.text);
+        resetStreamingTimeout(); // Reset safety timeout on each chunk
         return;
       }
 
@@ -79,12 +116,72 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
 
       if (data.type === 'message_stop') {
         setIsStreaming(false);
+        clearStreamingTimeout();
+        return;
+      }
+
+      if (data.type === 'swarm.status') {
+        setSwarmStatus(data);
+        return;
+      }
+
+      if (data.type === 'swarm.init.done') {
+        setSwarmInitializing(false);
+        // Auto-request fresh status after init completes
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'swarm.status' }));
+        }
+        return;
+      }
+
+      if (data.type === 'swarm.stop.done') {
+        setSwarmStopping(false);
+        // Auto-request fresh status after stop completes
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'swarm.status' }));
+        }
+        return;
+      }
+
+      if (data.type === 'deploy.output') {
+        if (data.data) {
+          setDeployLogs((prev) => [...prev, data.data]);
+        }
+        return;
+      }
+
+      if (data.type === 'deploy.done') {
+        setDeploying(false);
+        return;
+      }
+
+      if (data.type === 'swarm.init.output' || data.type === 'swarm.stop.output' || data.type === 'swarm.log' || data.type === 'swarm.init.all.output') {
+        const logLine = data.data || data.text;
+        if (logLine) {
+          setSwarmLogs((prev) => [...prev, logLine]);
+        }
+        return;
+      }
+
+      if (data.type === 'swarm.init.all.done') {
+        // Multi-project swarm launch complete
+        return;
+      }
+
+      if (data.type === 'memory_context') {
+        setMemoryContext(data.context || null);
+        return;
+      }
+
+      if (data.type === 'memory_saved') {
+        setMemorySaved({ key: data.key || '', value: data.value || '' });
         return;
       }
 
       if (data.type === 'error') {
         setError(data.message || 'Bridge error');
         setIsStreaming(false);
+        clearStreamingTimeout();
         return;
       }
     };
@@ -92,34 +189,38 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     ws.onclose = () => {
       setStatus('disconnected');
       wsRef.current = null;
-      // Auto-reconnect after 5s (silent — no error shown)
+      // Fast reconnect — 500ms instead of 5s so we don't miss events
       reconnectTimerRef.current = setTimeout(() => {
         connect();
-      }, 5000);
+      }, 500);
     };
 
     ws.onerror = () => {
       // Graceful — bridge just isn't running
       setStatus('disconnected');
       cleanup();
-      // Retry silently after 5s
+      // Slower retry when bridge is down
       reconnectTimerRef.current = setTimeout(() => {
         connect();
-      }, 5000);
+      }, 3000);
     };
-  }, [cleanup]);
+  }, [cleanup, resetStreamingTimeout, clearStreamingTimeout]);
 
   useEffect(() => {
     connect();
-    return cleanup;
-  }, [connect, cleanup]);
+    return () => {
+      cleanup();
+      clearStreamingTimeout();
+    };
+  }, [connect, cleanup, clearStreamingTimeout]);
 
   const sendMessage = useCallback(
-    (conversationId: string, message: string, systemPrompt?: string, teamsEnabled?: boolean, agentId?: string) => {
+    (conversationId: string, message: string, systemPrompt?: string, teamsEnabled?: boolean, agentId?: string, rufloEnabled?: boolean) => {
       if (!wsRef.current || status !== 'connected') return;
       setStreamingText('');
       setIsStreaming(true);
       setError(null);
+      resetStreamingTimeout(); // Start safety timeout
 
       // Include auth token so bridge can persist messages
       const token = localStorage.getItem('jarvis_token');
@@ -133,10 +234,37 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
       if (systemPrompt) payload.systemPrompt = systemPrompt;
       if (teamsEnabled) payload.teamsEnabled = true;
       if (agentId) payload.agentId = agentId;
+      if (rufloEnabled) payload.rufloEnabled = true;
       wsRef.current.send(JSON.stringify(payload));
+    },
+    [status, resetStreamingTimeout],
+  );
+
+  const sendSwarmCommand = useCallback(
+    (type: string, params?: Record<string, unknown>) => {
+      if (!wsRef.current || status !== 'connected') return;
+      if (type === 'swarm.init') setSwarmInitializing(true);
+      if (type === 'swarm.stop') setSwarmStopping(true);
+      const token = localStorage.getItem('jarvis_token');
+      wsRef.current.send(JSON.stringify({ type, ...params, authToken: token || undefined }));
     },
     [status],
   );
+
+  const clearSwarmLogs = useCallback(() => {
+    setSwarmLogs([]);
+  }, []);
+
+  const startDeploy = useCallback(() => {
+    if (!wsRef.current || status !== 'connected') return;
+    setDeploying(true);
+    setDeployLogs([]);
+    wsRef.current.send(JSON.stringify({ type: 'deploy' }));
+  }, [status]);
+
+  const clearDeployLogs = useCallback(() => {
+    setDeployLogs([]);
+  }, []);
 
   const retry = useCallback(() => {
     connect();
@@ -146,9 +274,21 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     isAvailable: status === 'connected',
     status,
     sendMessage,
+    sendSwarmCommand,
     streamingText,
     isStreaming,
     error,
     retry,
+    swarmStatus,
+    swarmLogs,
+    clearSwarmLogs,
+    swarmInitializing,
+    swarmStopping,
+    deploying,
+    deployLogs,
+    startDeploy,
+    clearDeployLogs,
+    memoryContext,
+    memorySaved,
   };
 }
