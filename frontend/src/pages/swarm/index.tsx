@@ -227,7 +227,11 @@ function formatTimeAgo(ts: string): string {
 
 export function Swarm() {
   const queryClient = useQueryClient();
-  const { swarmStatus, swarmLogs, sendSwarmCommand, isAvailable, clearSwarmLogs, swarmInitializing, swarmStopping } = useClaudeBridge();
+  const {
+    swarmStatus, swarmLogs, sendSwarmCommand, isAvailable, clearSwarmLogs,
+    swarmInitializing, swarmStopping,
+    swarmStatusUpdate, swarmAgentUpdates, swarmOutputLog, swarmStopped, clearSwarmOutputLog,
+  } = useClaudeBridge();
   const logsEndRef = useRef<HTMLDivElement>(null);
   const [topology, setTopology] = useState('hierarchical-mesh');
   const [maxAgents, setMaxAgents] = useState(5);
@@ -276,7 +280,8 @@ export function Swarm() {
     queryClient.invalidateQueries({ queryKey: ['settings'] });
   };
 
-  const agents = (swarmStatus as any)?.agents as Array<{
+  // Prefer new protocol swarmStatusUpdate data; fall back to legacy swarmStatus
+  const agents = (swarmStatusUpdate?.agents || (swarmStatus as any)?.agents) as Array<{
     name: string;
     type: string;
     role?: string;
@@ -285,7 +290,7 @@ export function Swarm() {
     progress?: number;
   }> | undefined;
 
-  const swarmActive = (swarmStatus as any)?.active === true;
+  const swarmActive = swarmStopped ? false : (swarmStatusUpdate?.active === true || (swarmStatus as any)?.active === true);
 
   // Calculate elapsed time since swarm init
   const [elapsed, setElapsed] = useState('');
@@ -539,29 +544,36 @@ export function Swarm() {
             </GlassPanel>
           </motion.div>
 
-          {/* Swarm Logs */}
+          {/* Live Output (new protocol: swarm_output) */}
           <motion.div variants={item}>
             <GlassPanel padding="none">
               <div className="p-4 border-b border-white/[0.06] flex items-center justify-between">
-                <h2 className="text-lg font-semibold text-white">Swarm Logs</h2>
+                <h2 className="text-lg font-semibold text-white">Live Output</h2>
                 <GlassButton
                   variant="ghost"
                   size="sm"
-                  onClick={clearSwarmLogs}
+                  onClick={() => { clearSwarmLogs(); clearSwarmOutputLog(); }}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Clear
                 </GlassButton>
               </div>
               <div className="max-h-96 overflow-y-auto p-4">
-                {swarmLogs.length === 0 ? (
-                  <p className="text-center text-white/50 py-8">No swarm logs yet</p>
+                {swarmOutputLog.length === 0 && swarmLogs.length === 0 ? (
+                  <p className="text-center text-white/50 py-8">No output yet — initialize a swarm to see live logs</p>
                 ) : (
-                  <div className="space-y-1">
-                    {swarmLogs.map((log, idx) => (
-                      <p key={idx} className="text-sm font-mono text-white/70 leading-relaxed">
-                        {log}
-                      </p>
+                  <div className="space-y-0.5">
+                    {(swarmOutputLog.length > 0 ? swarmOutputLog : swarmLogs.map((l) => ({ stream: 'stdout' as const, data: l, timestamp: '', session_id: null }))).map((entry, idx) => (
+                      <div key={idx} className="flex gap-2 items-start">
+                        {typeof entry === 'object' && 'stream' in entry && (
+                          <span className={`text-[10px] font-mono mt-0.5 flex-shrink-0 w-10 ${entry.stream === 'stderr' ? 'text-red-400/60' : 'text-blue-400/40'}`}>
+                            {entry.stream === 'stderr' ? 'err' : 'out'}
+                          </span>
+                        )}
+                        <p className={`text-sm font-mono leading-relaxed flex-1 ${typeof entry === 'object' && 'stream' in entry && entry.stream === 'stderr' ? 'text-red-300/70' : 'text-white/70'}`}>
+                          {typeof entry === 'object' && 'data' in entry ? entry.data : String(entry)}
+                        </p>
+                      </div>
                     ))}
                     <div ref={logsEndRef} />
                   </div>
@@ -569,6 +581,37 @@ export function Swarm() {
               </div>
             </GlassPanel>
           </motion.div>
+
+          {/* Agent Updates (new protocol: swarm_agent_update) */}
+          {swarmAgentUpdates.length > 0 && (
+            <motion.div variants={item}>
+              <GlassPanel padding="none">
+                <div className="p-4 border-b border-white/[0.06]">
+                  <h2 className="text-lg font-semibold text-white">Agent Status Changes</h2>
+                </div>
+                <div className="max-h-48 overflow-y-auto p-4">
+                  <div className="space-y-1">
+                    {swarmAgentUpdates.slice(-20).map((update, idx) => (
+                      <div key={idx} className="flex items-center gap-2 text-sm">
+                        <span className="text-white/70 font-mono">{update.agent.name || update.agent.id}</span>
+                        <span className="text-white/30">{update.previous_status || 'new'}</span>
+                        <span className="text-white/30">&rarr;</span>
+                        <span className={`font-medium ${
+                          update.agent.status === 'working' ? 'text-green-400' :
+                          update.agent.status === 'error' ? 'text-red-400' :
+                          update.agent.status === 'terminated' ? 'text-white/40' :
+                          'text-blue-400'
+                        }`}>{update.agent.status}</span>
+                        {update.timestamp && (
+                          <span className="text-[10px] text-white/20 ml-auto">{new Date(update.timestamp).toLocaleTimeString()}</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </GlassPanel>
+            </motion.div>
+          )}
 
           {/* Recent Sessions */}
           <motion.div variants={item}>

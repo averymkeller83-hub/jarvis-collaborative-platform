@@ -3,6 +3,49 @@ import { CLAUDE_BRIDGE_WS_URL } from './constants';
 
 type Status = 'disconnected' | 'connecting' | 'connected';
 
+export interface SwarmAgent {
+  id?: string;
+  name: string;
+  role: string;
+  type?: string;
+  status: string;
+  current_task?: string;
+  progress?: number;
+}
+
+export interface SwarmInitResult {
+  success: boolean;
+  session_id?: string;
+  topology?: string;
+  max_agents?: number;
+  agent_count?: number;
+  agents?: SwarmAgent[];
+  task?: string | null;
+  error?: string;
+  timestamp: string;
+}
+
+export interface SwarmStatusUpdate {
+  session_id: string | null;
+  active: boolean;
+  agents: SwarmAgent[];
+  topology?: string | null;
+  timestamp: string;
+}
+
+export interface SwarmAgentUpdate {
+  agent: SwarmAgent;
+  previous_status: string | null;
+  timestamp: string;
+}
+
+export interface SwarmOutput {
+  stream: 'stdout' | 'stderr';
+  data: string;
+  session_id?: string | null;
+  timestamp: string;
+}
+
 export interface UseClaudeBridgeReturn {
   isAvailable: boolean;
   status: Status;
@@ -23,6 +66,17 @@ export interface UseClaudeBridgeReturn {
   clearDeployLogs: () => void;
   memoryContext: string | null;
   memorySaved: { key: string; value: string } | null;
+  /** New protocol: latest swarm init result */
+  swarmInitResult: SwarmInitResult | null;
+  /** New protocol: latest swarm_status_update (fires every 10s) */
+  swarmStatusUpdate: SwarmStatusUpdate | null;
+  /** New protocol: per-agent status change events */
+  swarmAgentUpdates: SwarmAgentUpdate[];
+  /** New protocol: live stdout/stderr output from ruflo process */
+  swarmOutputLog: SwarmOutput[];
+  /** New protocol: swarm stopped event */
+  swarmStopped: boolean;
+  clearSwarmOutputLog: () => void;
 }
 
 export function useClaudeBridge(): UseClaudeBridgeReturn {
@@ -38,6 +92,12 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   const [deployLogs, setDeployLogs] = useState<string[]>([]);
   const [memoryContext, setMemoryContext] = useState<string | null>(null);
   const [memorySaved, setMemorySaved] = useState<{ key: string; value: string } | null>(null);
+  // New swarm monitoring protocol state
+  const [swarmInitResult, setSwarmInitResult] = useState<SwarmInitResult | null>(null);
+  const [swarmStatusUpdate, setSwarmStatusUpdate] = useState<SwarmStatusUpdate | null>(null);
+  const [swarmAgentUpdates, setSwarmAgentUpdates] = useState<SwarmAgentUpdate[]>([]);
+  const [swarmOutputLog, setSwarmOutputLog] = useState<SwarmOutput[]>([]);
+  const [swarmStopped, setSwarmStopped] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -168,6 +228,47 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
         return;
       }
 
+      // ─── New Swarm Monitoring Protocol ─────────────────────────────
+      if (data.type === 'swarm_init_result') {
+        setSwarmInitResult(data as SwarmInitResult);
+        setSwarmStopped(false);
+        // Also update legacy swarm status with agent data if available
+        if (data.success && data.agents) {
+          setSwarmStatus({ active: true, agents: data.agents, topology: data.topology });
+        }
+        return;
+      }
+
+      if (data.type === 'swarm_status_update') {
+        setSwarmStatusUpdate(data as SwarmStatusUpdate);
+        // Keep legacy swarmStatus in sync
+        setSwarmStatus({ active: data.active, agents: data.agents, topology: data.topology });
+        return;
+      }
+
+      if (data.type === 'swarm_agent_update') {
+        setSwarmAgentUpdates((prev) => [...prev.slice(-99), data as SwarmAgentUpdate]);
+        return;
+      }
+
+      if (data.type === 'swarm_output') {
+        setSwarmOutputLog((prev) => [...prev.slice(-499), data as SwarmOutput]);
+        // Also feed into legacy swarm logs for backward compat
+        if (data.data) {
+          setSwarmLogs((prev) => [...prev, data.data]);
+        }
+        return;
+      }
+
+      if (data.type === 'swarm_stopped') {
+        setSwarmStopped(true);
+        setSwarmStatusUpdate(null);
+        setSwarmInitResult(null);
+        // Clear legacy swarm status
+        setSwarmStatus({ active: false, agents: [] });
+        return;
+      }
+
       if (data.type === 'memory_context') {
         setMemoryContext(data.context || null);
         return;
@@ -243,7 +344,13 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   const sendSwarmCommand = useCallback(
     (type: string, params?: Record<string, unknown>) => {
       if (!wsRef.current || status !== 'connected') return;
-      if (type === 'swarm.init') setSwarmInitializing(true);
+      if (type === 'swarm.init') {
+        setSwarmInitializing(true);
+        setSwarmStopped(false);
+        setSwarmInitResult(null);
+        setSwarmOutputLog([]);
+        setSwarmAgentUpdates([]);
+      }
       if (type === 'swarm.stop') setSwarmStopping(true);
       const token = localStorage.getItem('jarvis_token');
       wsRef.current.send(JSON.stringify({ type, ...params, authToken: token || undefined }));
@@ -264,6 +371,11 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
 
   const clearDeployLogs = useCallback(() => {
     setDeployLogs([]);
+  }, []);
+
+  const clearSwarmOutputLog = useCallback(() => {
+    setSwarmOutputLog([]);
+    setSwarmAgentUpdates([]);
   }, []);
 
   const retry = useCallback(() => {
@@ -290,5 +402,12 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     clearDeployLogs,
     memoryContext,
     memorySaved,
+    // New swarm monitoring protocol
+    swarmInitResult,
+    swarmStatusUpdate,
+    swarmAgentUpdates,
+    swarmOutputLog,
+    swarmStopped,
+    clearSwarmOutputLog,
   };
 }

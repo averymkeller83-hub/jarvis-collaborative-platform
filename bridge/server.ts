@@ -267,9 +267,18 @@ function stopAgentHeartbeat(agentId: string): void {
 // ─── RuFlow Agent Status Polling ─────────────────────────────────────
 
 let rufloStatusInterval: ReturnType<typeof setInterval> | null = null;
-const RUFLO_POLL_INTERVAL_MS = 30_000; // 30 seconds
+const RUFLO_POLL_INTERVAL_MS = 10_000; // 10 seconds — swarm_status_update fires at this cadence
 
-/** Parse ruflo status output and update each agent in the Worker API */
+/** Track last-known agent statuses for change detection (swarm_agent_update) */
+const lastAgentStatuses = new Map<string, string>();
+
+/** Normalize RuFlow agent status to our canonical statuses */
+const RUFLO_STATUS_MAP: Record<string, string> = {
+  running: 'working', active: 'working', idle: 'idle',
+  completed: 'complete', failed: 'error', error: 'error', stopped: 'terminated',
+};
+
+/** Parse ruflo status output, update Worker API, and broadcast WS updates */
 async function pollRufloAgentStatuses(authToken?: string): Promise<void> {
   try {
     const proc = Bun.spawn([RUFLO_BIN, 'status', '--format', 'json'], {
@@ -286,24 +295,50 @@ async function pollRufloAgentStatuses(authToken?: string): Promise<void> {
 
     // Expected shape: { agents: [{ id, status, task, ... }] } or similar
     const agents = data.agents || data.swarm?.agents || [];
+    const agentList: Array<Record<string, unknown>> = [];
+
     for (const agent of agents) {
       if (!agent.id) continue;
-      const statusMap: Record<string, string> = {
-        running: 'working',
-        active: 'working',
-        idle: 'idle',
-        completed: 'complete',
-        failed: 'error',
-        error: 'error',
-        stopped: 'terminated',
-      };
-      const mappedStatus = statusMap[agent.status?.toLowerCase()] || agent.status;
-      await sendAgentHeartbeat(agent.id, {
+      const mappedStatus = RUFLO_STATUS_MAP[agent.status?.toLowerCase()] || agent.status;
+      const agentData = {
+        id: agent.id,
+        name: agent.name || agent.id,
+        role: agent.role || agent.type || 'worker',
         status: mappedStatus,
         current_task: agent.task || agent.current_task || undefined,
+        progress: agent.progress,
+      };
+      agentList.push(agentData);
+
+      await sendAgentHeartbeat(agent.id, {
+        status: mappedStatus,
+        current_task: agentData.current_task,
       }, authToken);
       console.log(`[Swarm] RuFlow agent ${agent.id}: ${mappedStatus}`);
+
+      // Detect per-agent status change → emit swarm_agent_update
+      const prevStatus = lastAgentStatuses.get(agent.id);
+      if (prevStatus !== undefined && prevStatus !== mappedStatus) {
+        wsSend(JSON.stringify({
+          type: 'swarm_agent_update',
+          agent: agentData,
+          previous_status: prevStatus,
+          timestamp: new Date().toISOString(),
+        }));
+        console.log(`[Swarm] Agent ${agent.id} status changed: ${prevStatus} → ${mappedStatus}`);
+      }
+      lastAgentStatuses.set(agent.id, mappedStatus);
     }
+
+    // Broadcast swarm_status_update with full agent list
+    wsSend(JSON.stringify({
+      type: 'swarm_status_update',
+      session_id: activeSwarmSessionId,
+      active: true,
+      agents: agentList,
+      topology: null, // Will be filled from session context if available
+      timestamp: new Date().toISOString(),
+    }));
   } catch (err) {
     // ruflo may not be running — this is expected and non-fatal
     console.log(`[Swarm] RuFlow status poll skipped: ${err}`);
@@ -490,7 +525,9 @@ async function handleSwarmInit(topology: string, maxAgents: number, task?: strin
         buffer = lines.pop() || '';
         for (const line of lines) {
           if (line.trim()) {
+            // Emit both legacy and new protocol message
             wsSend(JSON.stringify({ type: 'swarm.init.output', data: line }));
+            wsSend(JSON.stringify({ type: 'swarm_output', stream: 'stdout', data: line, session_id: sessionId, timestamp: new Date().toISOString() }));
           }
         }
       }
@@ -500,11 +537,18 @@ async function handleSwarmInit(topology: string, maxAgents: number, task?: strin
 
     if (buffer.trim()) {
       wsSend(JSON.stringify({ type: 'swarm.init.output', data: buffer }));
+      wsSend(JSON.stringify({ type: 'swarm_output', stream: 'stdout', data: buffer, session_id: sessionId, timestamp: new Date().toISOString() }));
     }
 
     const errText = await new Response(proc.stderr).text();
     if (errText.trim()) {
       console.log('[Swarm] ruflo swarm init stderr:', errText.slice(0, 200));
+      // Stream stderr lines as swarm_output
+      for (const errLine of errText.split('\n')) {
+        if (errLine.trim()) {
+          wsSend(JSON.stringify({ type: 'swarm_output', stream: 'stderr', data: errLine, session_id: sessionId, timestamp: new Date().toISOString() }));
+        }
+      }
     }
 
     // Register agents in Worker API based on topology
@@ -514,6 +558,8 @@ async function handleSwarmInit(topology: string, maxAgents: number, task?: strin
       if (agentId) {
         // Set initial status to "spawning" then "working"
         await updateAgentStatus(agentId, 'working', { current_task: task || 'Swarm task' }, authToken);
+        // Track initial status for change detection
+        lastAgentStatuses.set(agentId, 'working');
         logActivity({
           activity_type: 'agent',
           title: 'Swarm agent spawned',
@@ -524,6 +570,13 @@ async function handleSwarmInit(topology: string, maxAgents: number, task?: strin
           agent_id: agentId,
           metadata: { session_id: sessionId, role, topology },
         }, authToken);
+        // Emit swarm_agent_update for newly spawned agent
+        wsSend(JSON.stringify({
+          type: 'swarm_agent_update',
+          agent: { id: agentId, name, role, status: 'working', current_task: task || 'Swarm task' },
+          previous_status: null,
+          timestamp: new Date().toISOString(),
+        }));
       }
     }
 
@@ -551,10 +604,37 @@ async function handleSwarmInit(topology: string, maxAgents: number, task?: strin
     }, authToken);
     console.log(`[Swarm] Session ${sessionId} initialized — ${swarmAgentIds.length} agents registered, polling started`);
 
+    // Legacy init done message
     wsSend(JSON.stringify({ type: 'swarm.init.done', sessionId, agentCount: swarmAgentIds.length }));
+
+    // New protocol: swarm_init_result
+    wsSend(JSON.stringify({
+      type: 'swarm_init_result',
+      success: true,
+      session_id: sessionId,
+      topology,
+      max_agents: maxAgents,
+      agent_count: swarmAgentIds.length,
+      agents: agentRoles.map((r, i) => ({
+        id: swarmAgentIds[i] || null,
+        name: r.name,
+        role: r.role,
+        status: 'working',
+      })),
+      task: task || null,
+      timestamp: new Date().toISOString(),
+    }));
   } catch (err) {
     wsSend(JSON.stringify({ type: 'swarm.init.output', data: `Error: ${err}` }));
     wsSend(JSON.stringify({ type: 'swarm.init.done', error: String(err) }));
+    // New protocol: swarm_init_result with error
+    wsSend(JSON.stringify({
+      type: 'swarm_init_result',
+      success: false,
+      error: String(err),
+      session_id: sessionId,
+      timestamp: new Date().toISOString(),
+    }));
   }
 }
 
@@ -607,9 +687,19 @@ async function handleSwarmStop(authToken?: string) {
   // Stop RuFlow agent status polling
   stopRufloStatusPolling();
 
-  // Update all swarm agents to "terminated" status
+  const stoppingSessionId = activeSwarmSessionId;
+
+  // Update all swarm agents to "terminated" status and emit per-agent updates
   await updateAllSwarmAgents('terminated', authToken);
   for (const agentId of swarmAgentIds) {
+    const prevStatus = lastAgentStatuses.get(agentId) || 'working';
+    wsSend(JSON.stringify({
+      type: 'swarm_agent_update',
+      agent: { id: agentId, status: 'terminated' },
+      previous_status: prevStatus,
+      timestamp: new Date().toISOString(),
+    }));
+    lastAgentStatuses.delete(agentId);
     logActivity({
       activity_type: 'agent',
       title: 'Swarm agent stopped',
@@ -661,6 +751,7 @@ async function handleSwarmStop(authToken?: string) {
         for (const line of lines) {
           if (line.trim()) {
             wsSend(JSON.stringify({ type: 'swarm.stop.output', data: line }));
+            wsSend(JSON.stringify({ type: 'swarm_output', stream: 'stdout', data: line, session_id: stoppingSessionId, timestamp: new Date().toISOString() }));
           }
         }
       }
@@ -670,17 +761,39 @@ async function handleSwarmStop(authToken?: string) {
 
     if (buffer.trim()) {
       wsSend(JSON.stringify({ type: 'swarm.stop.output', data: buffer }));
+      wsSend(JSON.stringify({ type: 'swarm_output', stream: 'stdout', data: buffer, session_id: stoppingSessionId, timestamp: new Date().toISOString() }));
     }
 
     const errText = await new Response(proc.stderr).text();
     if (errText.trim()) {
       console.log('[Swarm] ruflo swarm stop stderr:', errText.slice(0, 200));
+      for (const errLine of errText.split('\n')) {
+        if (errLine.trim()) {
+          wsSend(JSON.stringify({ type: 'swarm_output', stream: 'stderr', data: errLine, session_id: stoppingSessionId, timestamp: new Date().toISOString() }));
+        }
+      }
     }
 
+    // Legacy stop done
     wsSend(JSON.stringify({ type: 'swarm.stop.done' }));
+
+    // New protocol: swarm_stopped
+    wsSend(JSON.stringify({
+      type: 'swarm_stopped',
+      session_id: stoppingSessionId,
+      agents_stopped: stoppedCount,
+      timestamp: new Date().toISOString(),
+    }));
   } catch (err) {
     wsSend(JSON.stringify({ type: 'swarm.stop.output', data: `Error: ${err}` }));
     wsSend(JSON.stringify({ type: 'swarm.stop.done', error: String(err) }));
+    wsSend(JSON.stringify({
+      type: 'swarm_stopped',
+      session_id: stoppingSessionId,
+      agents_stopped: stoppedCount,
+      error: String(err),
+      timestamp: new Date().toISOString(),
+    }));
   }
 }
 

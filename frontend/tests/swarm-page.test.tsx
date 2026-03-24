@@ -16,6 +16,13 @@ vi.mock('../src/lib/use-claude-bridge', () => ({
     clearSwarmLogs: vi.fn(),
     swarmInitializing: false,
     swarmStopping: false,
+    // New swarm monitoring protocol fields
+    swarmInitResult: null,
+    swarmStatusUpdate: null,
+    swarmAgentUpdates: [],
+    swarmOutputLog: [],
+    swarmStopped: false,
+    clearSwarmOutputLog: vi.fn(),
   }),
 }));
 
@@ -134,8 +141,8 @@ describe('Swarm Page', () => {
     expect(screen.getByText('No swarm sessions yet')).toBeDefined();
   });
 
-  it('shows empty state when no logs', () => {
+  it('shows empty state when no output', () => {
     renderSwarm();
-    expect(screen.getByText('No swarm logs yet')).toBeDefined();
+    expect(screen.getByText(/No output yet/)).toBeDefined();
   });
 });
