@@ -17,7 +17,7 @@ const STATE_FILE = join(JARVIS_DIR, '.sync-state.json');
 const API_BASE = 'https://avery-keller.net/api';
 const SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
-const DIRS = ['Research', 'Agents', 'Activity', 'Conversations', 'Knowledge'] as const;
+const DIRS = ['Research', 'Agents', 'Activity', 'Conversations', 'Knowledge', 'Decisions', 'Daily'] as const;
 const KNOWLEDGE_DIR = join(JARVIS_DIR, 'Knowledge');
 const KNOWLEDGE_MAX_CHARS = 4000;
 
@@ -27,25 +27,39 @@ interface SyncState {
 
 export class ObsidianSync {
   private token: string;
+  private passphrase: string | null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private state: SyncState = {};
   private knowledgeCache: string = '';
   private knowledgeWatcher: FSWatcher | null = null;
 
-  constructor(token: string) {
+  constructor(token: string, passphrase?: string | null) {
     this.token = token;
+    this.passphrase = passphrase ?? null;
   }
 
   start() {
-    this.ensureDirs();
+    try {
+      this.ensureDirs();
+    } catch (err) {
+      console.error('[ObsidianSync] Failed to create vault directories:', err);
+      return;
+    }
+
     this.loadState();
     this.refreshKnowledgeCache();
     this.watchKnowledge();
-    console.log(`[obsidian-sync] Syncing to ${JARVIS_DIR}`);
+    console.log(`[ObsidianSync] Syncing to ${JARVIS_DIR}`);
 
     // Run immediately, then on interval
-    this.sync();
-    this.timer = setInterval(() => this.sync(), SYNC_INTERVAL_MS);
+    this.sync().catch((err) => {
+      console.error('[ObsidianSync] Initial sync failed:', err);
+    });
+    this.timer = setInterval(() => {
+      this.sync().catch((err) => {
+        console.error('[ObsidianSync] Scheduled sync failed:', err);
+      });
+    }, SYNC_INTERVAL_MS);
   }
 
   stop() {
@@ -57,7 +71,7 @@ export class ObsidianSync {
       this.knowledgeWatcher.close();
       this.knowledgeWatcher = null;
     }
-    console.log('[obsidian-sync] Stopped');
+    console.log('[ObsidianSync] Stopped');
   }
 
   // ─── Knowledge Base ───────────────────────────────────────────────
@@ -71,11 +85,18 @@ export class ObsidianSync {
   private refreshKnowledgeCache() {
     try {
       if (!existsSync(KNOWLEDGE_DIR)) {
+        // Create it if missing so the watcher can be set up
+        try {
+          mkdirSync(KNOWLEDGE_DIR, { recursive: true });
+          console.log('[ObsidianSync] Created missing Knowledge/ directory');
+        } catch (mkdirErr) {
+          console.error('[ObsidianSync] Failed to create Knowledge/ directory:', mkdirErr);
+        }
         this.knowledgeCache = '';
         return;
       }
 
-      const files = readdirSync(KNOWLEDGE_DIR).filter((f) => f.endsWith('.md'));
+      const files = readdirSync(KNOWLEDGE_DIR).filter((f) => f.endsWith('.md') && !f.startsWith('_'));
       if (files.length === 0) {
         this.knowledgeCache = '';
         return;
@@ -106,8 +127,8 @@ export class ObsidianSync {
 
           entries.push(`## ${name}\n${trimmed}`);
           totalChars += trimmed.length;
-        } catch {
-          // Skip unreadable files
+        } catch (readErr) {
+          console.error(`[ObsidianSync] Failed to read Knowledge file ${file}:`, readErr);
         }
       }
 
@@ -117,8 +138,9 @@ export class ObsidianSync {
       }
 
       this.knowledgeCache = `\n\n<vault_knowledge>\n${entries.join('\n\n')}\n</vault_knowledge>`;
-      console.log(`[obsidian-sync] Knowledge cache loaded: ${files.length} files, ${totalChars} chars`);
-    } catch {
+      console.log(`[ObsidianSync] Knowledge cache loaded: ${files.length} files, ${totalChars} chars`);
+    } catch (err) {
+      console.error('[ObsidianSync] Failed to refresh knowledge cache:', err);
       this.knowledgeCache = '';
     }
   }
@@ -126,7 +148,15 @@ export class ObsidianSync {
   /** Watches Knowledge/ for changes and refreshes cache */
   private watchKnowledge() {
     try {
-      if (!existsSync(KNOWLEDGE_DIR)) return;
+      // Ensure directory exists before watching
+      if (!existsSync(KNOWLEDGE_DIR)) {
+        try {
+          mkdirSync(KNOWLEDGE_DIR, { recursive: true });
+        } catch (mkdirErr) {
+          console.error('[ObsidianSync] Cannot create Knowledge/ for watcher:', mkdirErr);
+          return;
+        }
+      }
 
       let debounce: ReturnType<typeof setTimeout> | null = null;
 
@@ -136,14 +166,14 @@ export class ObsidianSync {
         // Debounce rapid changes (e.g. editor auto-save)
         if (debounce) clearTimeout(debounce);
         debounce = setTimeout(() => {
-          console.log(`[obsidian-sync] Knowledge file changed: ${filename}`);
+          console.log(`[ObsidianSync] Knowledge file changed: ${filename}`);
           this.refreshKnowledgeCache();
         }, 500);
       });
 
-      console.log('[obsidian-sync] Watching Knowledge/ for changes');
+      console.log('[ObsidianSync] Watching Knowledge/ for changes');
     } catch (err) {
-      console.error('[obsidian-sync] Failed to watch Knowledge/:', err);
+      console.error('[ObsidianSync] Failed to watch Knowledge/:', err);
     }
   }
 
@@ -159,9 +189,11 @@ export class ObsidianSync {
     ]);
 
     // Log failures
+    let hasFailures = false;
     for (const r of results) {
       if (r.status === 'rejected') {
-        console.error('[obsidian-sync] Sync error:', r.reason);
+        hasFailures = true;
+        console.error('[ObsidianSync] Sync error:', r.reason);
       }
     }
 
@@ -169,7 +201,42 @@ export class ObsidianSync {
     this.saveState();
 
     const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-    console.log(`[obsidian-sync] Sync complete in ${elapsed}s`);
+    if (hasFailures) {
+      console.warn(`[ObsidianSync] Sync finished with errors in ${elapsed}s`);
+    } else {
+      console.log(`[ObsidianSync] Sync completed successfully in ${elapsed}s`);
+    }
+  }
+
+  // ─── Auth Refresh ─────────────────────────────────────────────────
+
+  /** Re-authenticates using passphrase when token expires */
+  private async refreshToken(): Promise<boolean> {
+    if (!this.passphrase) {
+      console.error('[ObsidianSync] Auth token expired and no JARVIS_PASSPHRASE available for refresh');
+      return false;
+    }
+
+    try {
+      const res = await fetch(`${API_BASE}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: this.passphrase }),
+      });
+
+      if (!res.ok) {
+        console.error(`[ObsidianSync] Token refresh failed: login returned ${res.status}`);
+        return false;
+      }
+
+      const data = (await res.json()) as { token: string };
+      this.token = data.token;
+      console.log('[ObsidianSync] Token refreshed successfully');
+      return true;
+    } catch (err) {
+      console.error('[ObsidianSync] Token refresh error:', err);
+      return false;
+    }
   }
 
   // ─── Research ────────────────────────────────────────────────────
@@ -183,15 +250,17 @@ export class ObsidianSync {
       if (this.state[key] === item.updated_at) continue;
 
       const filename = this.sanitize(item.title || `research-${item.id}`);
-      const tags = (item.tags || []).map((t: string) => `#${t}`).join(' ');
+      const tags = (item.tags || []).map((t: string) => `"${t}"`).join(', ');
 
       const md = [
         '---',
+        `type: research`,
+        `title: "${(item.title || 'Untitled Research').replace(/"/g, '\\"')}"`,
+        `created: "${item.created_at || ''}"`,
+        `tags: [${tags}]`,
         `id: "${item.id}"`,
         `status: "${item.status || 'new'}"`,
         `source: "${item.source || ''}"`,
-        `tags: [${(item.tags || []).map((t: string) => `"${t}"`).join(', ')}]`,
-        `created: "${item.created_at || ''}"`,
         `updated: "${item.updated_at || ''}"`,
         '---',
         '',
@@ -200,8 +269,6 @@ export class ObsidianSync {
         item.summary ? `> ${item.summary}` : '',
         '',
         item.content || '',
-        '',
-        tags ? `---\n${tags}` : '',
         '',
         '*Synced from Jarvis Dashboard*',
       ]
@@ -228,7 +295,8 @@ export class ObsidianSync {
       try {
         memories = await this.get(`/agents/${agent.id}/memories`);
         if (!Array.isArray(memories)) memories = [];
-      } catch {
+      } catch (err) {
+        console.error(`[ObsidianSync] Failed to fetch memories for agent ${agent.id}:`, err);
         memories = [];
       }
 
@@ -239,6 +307,10 @@ export class ObsidianSync {
 
       const md = [
         '---',
+        `type: agent`,
+        `title: "${(agent.name || 'Unnamed Agent').replace(/"/g, '\\"')}"`,
+        `created: "${agent.created_at || agent.updated_at || ''}"`,
+        `tags: [agent, "${agent.status || 'idle'}"]`,
         `id: "${agent.id}"`,
         `status: "${agent.status || 'idle'}"`,
         `model: "${agent.model || ''}"`,
@@ -291,6 +363,10 @@ export class ObsidianSync {
 
       const md = [
         '---',
+        `type: activity`,
+        `title: "Activity Log — ${date}"`,
+        `created: "${date}"`,
+        `tags: [activity, daily-log]`,
         `date: "${date}"`,
         `entries: ${entries.length}`,
         '---',
@@ -321,7 +397,8 @@ export class ObsidianSync {
       let full: any;
       try {
         full = await this.get(`/conversations/${convo.id}`);
-      } catch {
+      } catch (err) {
+        console.error(`[ObsidianSync] Failed to fetch conversation ${convo.id}:`, err);
         continue;
       }
 
@@ -337,10 +414,12 @@ export class ObsidianSync {
 
       const md = [
         '---',
-        `id: "${convo.id}"`,
-        `title: "${(convo.title || '').replace(/"/g, '\\"')}"`,
-        `messages: ${msgs.length}`,
+        `type: conversation`,
+        `title: "${(convo.title || 'Untitled Conversation').replace(/"/g, '\\"')}"`,
         `created: "${convo.created_at || ''}"`,
+        `tags: [conversation]`,
+        `id: "${convo.id}"`,
+        `messages: ${msgs.length}`,
         `updated: "${convo.updated_at || ''}"`,
         '---',
         '',
@@ -365,7 +444,7 @@ export class ObsidianSync {
       const dirPath = join(JARVIS_DIR, dir);
       if (!existsSync(dirPath)) continue;
 
-      const files = this.listDir(dirPath).filter((f) => f.endsWith('.md'));
+      const files = this.listDir(dirPath).filter((f) => f.endsWith('.md') && !f.startsWith('_'));
       if (files.length === 0) continue;
 
       sections.push(`## ${dir}`, '');
@@ -386,15 +465,37 @@ export class ObsidianSync {
     const res = await fetch(`${API_BASE}${path}`, {
       headers: { Authorization: `Bearer ${this.token}` },
     });
-    if (!res.ok) throw new Error(`API ${path} returned ${res.status}`);
+
+    // Handle auth failures with token refresh
+    if (res.status === 401 || res.status === 403) {
+      console.warn(`[ObsidianSync] Auth failed (${res.status}) for ${path}, attempting token refresh...`);
+      const refreshed = await this.refreshToken();
+      if (refreshed) {
+        // Retry with new token
+        const retryRes = await fetch(`${API_BASE}${path}`, {
+          headers: { Authorization: `Bearer ${this.token}` },
+        });
+        if (!retryRes.ok) {
+          throw new Error(`[ObsidianSync] API ${path} returned ${retryRes.status} after token refresh`);
+        }
+        return retryRes.json();
+      }
+      throw new Error(`[ObsidianSync] Auth failed for ${path} and token refresh unavailable`);
+    }
+
+    if (!res.ok) {
+      throw new Error(`[ObsidianSync] API ${path} returned ${res.status}`);
+    }
     return res.json();
   }
 
   private ensureDirs() {
     mkdirSync(JARVIS_DIR, { recursive: true });
     for (const dir of DIRS) {
-      mkdirSync(join(JARVIS_DIR, dir), { recursive: true });
+      const dirPath = join(JARVIS_DIR, dir);
+      mkdirSync(dirPath, { recursive: true });
     }
+    console.log(`[ObsidianSync] Vault directories ensured: ${DIRS.join(', ')}`);
   }
 
   private loadState() {
@@ -402,7 +503,8 @@ export class ObsidianSync {
       if (existsSync(STATE_FILE)) {
         this.state = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
       }
-    } catch {
+    } catch (err) {
+      console.error('[ObsidianSync] Failed to load sync state, starting fresh:', err);
       this.state = {};
     }
   }
@@ -411,12 +513,16 @@ export class ObsidianSync {
     try {
       writeFileSync(STATE_FILE, JSON.stringify(this.state, null, 2), 'utf-8');
     } catch (err) {
-      console.error('[obsidian-sync] Failed to save state:', err);
+      console.error('[ObsidianSync] Failed to save state:', err);
     }
   }
 
   private writeFile(dir: string, filename: string, content: string) {
-    writeFileSync(join(JARVIS_DIR, dir, filename), content, 'utf-8');
+    try {
+      writeFileSync(join(JARVIS_DIR, dir, filename), content, 'utf-8');
+    } catch (err) {
+      console.error(`[ObsidianSync] Failed to write ${dir}/${filename}:`, err);
+    }
   }
 
   private sanitize(name: string): string {
@@ -430,7 +536,8 @@ export class ObsidianSync {
   private listDir(dirPath: string): string[] {
     try {
       return readdirSync(dirPath) as string[];
-    } catch {
+    } catch (err) {
+      console.error(`[ObsidianSync] Failed to list directory ${dirPath}:`, err);
       return [];
     }
   }

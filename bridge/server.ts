@@ -34,14 +34,27 @@ const teamsEnabledMap = new Map<string, boolean>();
 /** Track active processes so we don't double-send */
 const activeProcs = new Map<string, ReturnType<typeof Bun.spawn>>();
 
+/** Track the latest connected WebSocket client so responses survive reconnects */
+let activeWs: any = null;
+
+/** Safe send to the latest active client — survives reconnects */
+function wsSend(data: string) {
+  if (activeWs) {
+    try { activeWs.send(data); } catch {}
+  }
+}
+
 interface IncomingMessage {
-  type: 'chat.send' | 'chat.resume';
+  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy';
   conversationId: string;
   message: string;
   authToken?: string;
   systemPrompt?: string;
   teamsEnabled?: boolean;
   agentId?: string;
+  rufloEnabled?: boolean;
+  topology?: string;
+  maxAgents?: number;
 }
 
 // ─── Persistence ─────────────────────────────────────────────────────
@@ -63,6 +76,34 @@ async function persistMessage(
     });
   } catch (err) {
     console.error(`[bridge] Failed to persist ${role} message:`, err);
+  }
+}
+
+// ─── Kimi Usage Persistence ──────────────────────────────────────────
+
+async function persistKimiUsage(
+  model: string,
+  inputTokens: number,
+  outputTokens: number,
+  conversationId?: string,
+  authToken?: string,
+) {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
+    await fetch(`${WORKER_API_BASE}/kimi/usage`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        conversation_id: conversationId,
+      }),
+    });
+  } catch (err) {
+    console.error('[bridge] Failed to persist Kimi usage:', err);
   }
 }
 
@@ -118,14 +159,360 @@ When you learn something important about the user, their preferences, or key fac
 <memory key="short_key_name">content to remember</memory>
 You can output multiple memory tags. They will be saved automatically and not shown to the user. Use descriptive snake_case keys. Only save genuinely useful, stable information — not transient details.`;
 
+// ─── Handle Swarm Status ─────────────────────────────────────────────
+
+const RUFLO_BIN = process.env.RUFLO_BIN || `${process.env.HOME}/.npm-global/bin/ruflo`;
+
+async function handleSwarmStatus() {
+  try {
+    const proc = Bun.spawn([RUFLO_BIN, 'status', '--format', 'json'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: cleanEnv,
+      cwd: PROJECT_ROOT,
+    });
+    const output = await new Response(proc.stdout).text();
+    const errText = await new Response(proc.stderr).text();
+    if (errText.trim()) {
+      console.log('[bridge] ruflo status stderr:', errText.slice(0, 200));
+    }
+    wsSend(JSON.stringify({ type: 'swarm.status', data: JSON.parse(output || '{}') }));
+  } catch (err) {
+    wsSend(JSON.stringify({ type: 'swarm.status', data: null, error: String(err) }));
+  }
+}
+
+// ─── Swarm Session Persistence ──────────────────────────────────────
+
+/** Track active swarm session ID */
+let activeSwarmSessionId: string | null = null;
+
+async function createSwarmSession(topology: string, maxAgents: number, authToken?: string): Promise<string> {
+  const sessionId = `swarm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    await fetch(`${WORKER_API_BASE}/swarm/sessions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: sessionId, topology, max_agents: maxAgents }),
+    });
+    console.log(`[bridge] Created swarm session ${sessionId}`);
+  } catch (err) {
+    console.error('[bridge] Failed to create swarm session:', err);
+  }
+  return sessionId;
+}
+
+async function stopSwarmSession(sessionId: string, authToken?: string): Promise<void> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    await fetch(`${WORKER_API_BASE}/swarm/sessions/${sessionId}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'stopped', stopped_at: new Date().toISOString() }),
+    });
+    console.log(`[bridge] Stopped swarm session ${sessionId}`);
+  } catch (err) {
+    console.error('[bridge] Failed to stop swarm session:', err);
+  }
+}
+
+// ─── Handle Swarm Init ──────────────────────────────────────────────
+
+async function handleSwarmInit(topology: string, maxAgents: number, authToken?: string) {
+  console.log(`[bridge] Spawning ruflo swarm init (topology=${topology}, maxAgents=${maxAgents})`);
+
+  // Create persistent session record
+  const sessionId = await createSwarmSession(topology, maxAgents, authToken);
+  activeSwarmSessionId = sessionId;
+
+  try {
+    const proc = Bun.spawn([RUFLO_BIN, 'swarm', 'init', '--topology', topology, '--max-agents', String(maxAgents), '--v3-mode'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: cleanEnv,
+      cwd: PROJECT_ROOT,
+    });
+
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (line.trim()) {
+            wsSend(JSON.stringify({ type: 'swarm.init.output', data: line }));
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[bridge] swarm init stream error:', err);
+    }
+
+    if (buffer.trim()) {
+      wsSend(JSON.stringify({ type: 'swarm.init.output', data: buffer }));
+    }
+
+    const errText = await new Response(proc.stderr).text();
+    if (errText.trim()) {
+      console.log('[bridge] ruflo swarm init stderr:', errText.slice(0, 200));
+    }
+
+    wsSend(JSON.stringify({ type: 'swarm.init.done', sessionId }));
+  } catch (err) {
+    wsSend(JSON.stringify({ type: 'swarm.init.output', data: `Error: ${err}` }));
+    wsSend(JSON.stringify({ type: 'swarm.init.done', error: String(err) }));
+  }
+}
+
+// ─── Handle Swarm Stop ──────────────────────────────────────────────
+
+async function handleSwarmStop(authToken?: string) {
+  console.log('[bridge] Spawning ruflo swarm stop');
+
+  // Stop persistent session record
+  if (activeSwarmSessionId) {
+    await stopSwarmSession(activeSwarmSessionId, authToken);
+    activeSwarmSessionId = null;
+  }
+
+  try {
+    const proc = Bun.spawn([RUFLO_BIN, 'swarm', 'stop'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: cleanEnv,
+      cwd: PROJECT_ROOT,
+    });
+
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (line.trim()) {
+            wsSend(JSON.stringify({ type: 'swarm.stop.output', data: line }));
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[bridge] swarm stop stream error:', err);
+    }
+
+    if (buffer.trim()) {
+      wsSend(JSON.stringify({ type: 'swarm.stop.output', data: buffer }));
+    }
+
+    const errText = await new Response(proc.stderr).text();
+    if (errText.trim()) {
+      console.log('[bridge] ruflo swarm stop stderr:', errText.slice(0, 200));
+    }
+
+    wsSend(JSON.stringify({ type: 'swarm.stop.done' }));
+  } catch (err) {
+    wsSend(JSON.stringify({ type: 'swarm.stop.output', data: `Error: ${err}` }));
+    wsSend(JSON.stringify({ type: 'swarm.stop.done', error: String(err) }));
+  }
+}
+
+// ─── Handle Swarm Init All (multi-project) ──────────────────────────
+
+async function handleSwarmInitAll(projects: Array<{ id: string; name: string; description?: string }>, authToken?: string) {
+  console.log(`[bridge] Launching swarms for ${projects.length} projects`);
+  wsSend(JSON.stringify({ type: 'swarm.init.all.output', data: `Launching swarms for ${projects.length} projects...` }));
+
+  for (const project of projects) {
+    const topology = 'star';
+    const maxAgents = 4;
+    const sessionId = await createSwarmSession(topology, maxAgents, authToken);
+
+    wsSend(JSON.stringify({ type: 'swarm.init.all.output', data: `→ ${project.name}: initializing swarm...` }));
+
+    try {
+      const taskDesc = project.description || project.name;
+      const proc = Bun.spawn([
+        RUFLO_BIN, 'swarm', 'init',
+        '--topology', topology,
+        '--max-agents', String(maxAgents),
+        '--v3-mode',
+        '--task', `Work on project: ${taskDesc}`,
+      ], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: cleanEnv,
+        cwd: PROJECT_ROOT,
+      });
+
+      const stdout = await new Response(proc.stdout).text();
+      const stderr = await new Response(proc.stderr).text();
+      const exitCode = await proc.exited;
+
+      if (exitCode !== 0) {
+        const errMsg = stderr.trim() || stdout.trim() || `Exit code ${exitCode}`;
+        wsSend(JSON.stringify({ type: 'swarm.init.all.output', data: `✗ ${project.name}: ${errMsg.slice(0, 150)}` }));
+      } else {
+        wsSend(JSON.stringify({ type: 'swarm.init.all.output', data: `✓ ${project.name}: swarm launched (session ${sessionId.slice(0, 12)}...)` }));
+      }
+    } catch (err) {
+      wsSend(JSON.stringify({ type: 'swarm.init.all.output', data: `✗ ${project.name}: ${err}` }));
+    }
+  }
+
+  wsSend(JSON.stringify({ type: 'swarm.init.all.done' }));
+  console.log('[bridge] All project swarms launched');
+}
+
+// ─── Handle Deploy ───────────────────────────────────────────────────
+
+const PROJECT_ROOT = `${process.env.HOME}/Desktop/projects/jarvis-control-center`;
+
+async function handleDeploy() {
+  console.log('[bridge] Starting deploy...');
+  const steps = [
+    { label: 'DB migration', cmd: ['npm', 'run', 'db:migrate:remote'], cwd: `${PROJECT_ROOT}/worker` },
+    { label: 'Worker deploy', cmd: ['npm', 'run', 'deploy'], cwd: `${PROJECT_ROOT}/worker` },
+    { label: 'Frontend build', cmd: ['npm', 'run', 'build'], cwd: `${PROJECT_ROOT}/frontend` },
+    { label: 'Frontend deploy', cmd: ['npx', 'wrangler', 'pages', 'deploy', 'dist', '--project-name', 'jarvis-control-center'], cwd: `${PROJECT_ROOT}/frontend` },
+  ];
+
+  for (const step of steps) {
+    wsSend(JSON.stringify({ type: 'deploy.output', data: `→ ${step.label}...` }));
+    try {
+      const proc = Bun.spawn(step.cmd, {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        cwd: step.cwd,
+        env: cleanEnv,
+      });
+      const stdout = await new Response(proc.stdout).text();
+      const stderr = await new Response(proc.stderr).text();
+      const exitCode = await proc.exited;
+
+      if (exitCode !== 0) {
+        const errMsg = stderr.trim() || stdout.trim() || `Exit code ${exitCode}`;
+        wsSend(JSON.stringify({ type: 'deploy.output', data: `✗ ${step.label} failed: ${errMsg.slice(0, 200)}` }));
+        wsSend(JSON.stringify({ type: 'deploy.done', success: false, error: `${step.label} failed` }));
+        return;
+      }
+      wsSend(JSON.stringify({ type: 'deploy.output', data: `✓ ${step.label} complete` }));
+    } catch (err) {
+      wsSend(JSON.stringify({ type: 'deploy.output', data: `✗ ${step.label} error: ${err}` }));
+      wsSend(JSON.stringify({ type: 'deploy.done', success: false, error: String(err) }));
+      return;
+    }
+  }
+
+  wsSend(JSON.stringify({ type: 'deploy.output', data: '✓ All deployed successfully!' }));
+
+  // Auto-spawn RuFlow swarm to build the latest research item
+  wsSend(JSON.stringify({ type: 'deploy.output', data: '→ Fetching latest research session...' }));
+  try {
+    const headers: Record<string, string> = {};
+    const token = process.env.JARVIS_AUTH_TOKEN || await getAutoLoginToken();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await fetch(`${WORKER_API_BASE}/research?limit=1&status=new`, { headers });
+    if (res.ok) {
+      const data = await res.json() as { sessions?: Array<{ id: string; title: string; content?: string; summary?: string }> };
+      const latest = data.sessions?.[0];
+      if (latest) {
+        wsSend(JSON.stringify({ type: 'deploy.output', data: `→ Found: "${latest.title}" — spawning RuFlow swarm...` }));
+
+        // Initialize the swarm
+        const topology = 'star';
+        const maxAgents = 5;
+        const sessionId = await createSwarmSession(topology, maxAgents, token);
+        activeSwarmSessionId = sessionId;
+
+        const taskDescription = latest.summary || latest.content?.slice(0, 500) || latest.title;
+        const proc = Bun.spawn([
+          RUFLO_BIN, 'swarm', 'init',
+          '--topology', topology,
+          '--max-agents', String(maxAgents),
+          '--v3-mode',
+          '--task', `Research and build: ${taskDescription}`,
+        ], {
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: cleanEnv,
+          cwd: PROJECT_ROOT,
+        });
+
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const line of lines) {
+              if (line.trim()) {
+                wsSend(JSON.stringify({ type: 'deploy.output', data: `  ${line}` }));
+              }
+            }
+          }
+        } catch {}
+        if (buffer.trim()) {
+          wsSend(JSON.stringify({ type: 'deploy.output', data: `  ${buffer}` }));
+        }
+
+        wsSend(JSON.stringify({ type: 'deploy.output', data: `✓ RuFlow swarm spawned for "${latest.title}"` }));
+      } else {
+        wsSend(JSON.stringify({ type: 'deploy.output', data: '— No new research sessions found, skipping swarm' }));
+      }
+    } else {
+      wsSend(JSON.stringify({ type: 'deploy.output', data: '— Could not fetch research sessions, skipping swarm' }));
+    }
+  } catch (err) {
+    wsSend(JSON.stringify({ type: 'deploy.output', data: `— Swarm auto-start failed: ${err}` }));
+  }
+
+  wsSend(JSON.stringify({ type: 'deploy.done', success: true }));
+  console.log('[bridge] Deploy complete');
+}
+
+/** Get a fresh token using the passphrase from env */
+async function getAutoLoginToken(): Promise<string | null> {
+  if (!process.env.JARVIS_PASSPHRASE) return null;
+  try {
+    const res = await fetch(`${WORKER_API_BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: process.env.JARVIS_PASSPHRASE }),
+    });
+    if (res.ok) {
+      const data = await res.json() as { token: string };
+      return data.token;
+    }
+  } catch {}
+  return null;
+}
+
 // ─── Handle Chat Message ─────────────────────────────────────────────
 
-async function handleChatMessage(ws: any, msg: IncomingMessage) {
+async function handleChatMessage(msg: IncomingMessage) {
   const { conversationId, message, authToken, systemPrompt, teamsEnabled, agentId } = msg;
 
   // Don't allow concurrent messages to same conversation
   if (activeProcs.has(conversationId)) {
-    ws.send(JSON.stringify({ type: 'error', message: 'A message is already being processed for this conversation' }));
+    wsSend(JSON.stringify({ type: 'error', message: 'A message is already being processed for this conversation' }));
     return;
   }
 
@@ -176,6 +563,20 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
     procEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = '1';
   }
 
+  // Enable RuFlo flow-mode hooks when ruflo is enabled
+  if (msg.rufloEnabled) {
+    procEnv.CLAUDE_FLOW_MODE = 'v3';
+    procEnv.CLAUDE_FLOW_HOOKS_ENABLED = 'true';
+  }
+
+  // Send heartbeat for agent activity tracking
+  if (agentId) {
+    fetch(`${WORKER_API_BASE}/agents/${agentId}/heartbeat`, {
+      method: 'POST',
+      headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : {},
+    }).catch(() => {});
+  }
+
   console.log(`[bridge] Spawning claude for ${conversationId}${existingSessionId ? ` (resume ${existingSessionId.slice(0, 8)}...)` : ' (new session)'}${teamsEnabledMap.get(conversationId) ? ' [teams]' : ''}`);
 
   const proc = Bun.spawn(args, {
@@ -189,6 +590,7 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
   // Stream stdout
   let fullText = '';
   let buffer = '';
+  let usageData: { input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_creation_tokens?: number } | null = null;
   const reader = proc.stdout.getReader();
   const decoder = new TextDecoder();
 
@@ -219,7 +621,7 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
         // content_block_delta — streaming text chunk
         if (data.type === 'content_block_delta' && data.delta?.text) {
           fullText += data.delta.text;
-          try { ws.send(JSON.stringify({ type: 'content_delta', text: data.delta.text })); } catch {}
+          wsSend(JSON.stringify({ type: 'content_delta', text: data.delta.text }));
         }
 
         // assistant message — may contain text blocks
@@ -227,7 +629,7 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
           for (const block of data.message.content) {
             if (block.type === 'text' && block.text) {
               fullText += block.text;
-              try { ws.send(JSON.stringify({ type: 'content_delta', text: block.text })); } catch {}
+              wsSend(JSON.stringify({ type: 'content_delta', text: block.text }));
             }
           }
         }
@@ -239,10 +641,20 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
             sessionMap.set(conversationId, data.session_id);
           }
 
+          // Capture token usage from result event
+          if (data.usage) {
+            usageData = {
+              input_tokens: data.usage.input_tokens || 0,
+              output_tokens: data.usage.output_tokens || 0,
+              cache_read_tokens: data.usage.cache_read_tokens || 0,
+              cache_creation_tokens: data.usage.cache_creation_tokens || 0,
+            };
+          }
+
           // Extract text from result if we didn't get content_block_deltas
           if (data.result && typeof data.result === 'string' && !fullText) {
             fullText = data.result;
-            try { ws.send(JSON.stringify({ type: 'content_delta', text: data.result })); } catch {}
+            wsSend(JSON.stringify({ type: 'content_delta', text: data.result }));
           }
         }
       }
@@ -255,12 +667,22 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
   if (buffer.trim()) {
     try {
       const data = JSON.parse(buffer);
-      if (data.type === 'result' && data.session_id) {
-        sessionMap.set(conversationId, data.session_id);
-      }
-      if (data.result && typeof data.result === 'string' && !fullText) {
-        fullText = data.result;
-        try { ws.send(JSON.stringify({ type: 'content_delta', text: data.result })); } catch {}
+      if (data.type === 'result') {
+        if (data.session_id) {
+          sessionMap.set(conversationId, data.session_id);
+        }
+        if (data.usage && !usageData) {
+          usageData = {
+            input_tokens: data.usage.input_tokens || 0,
+            output_tokens: data.usage.output_tokens || 0,
+            cache_read_tokens: data.usage.cache_read_tokens || 0,
+            cache_creation_tokens: data.usage.cache_creation_tokens || 0,
+          };
+        }
+        if (data.result && typeof data.result === 'string' && !fullText) {
+          fullText = data.result;
+          wsSend(JSON.stringify({ type: 'content_delta', text: data.result }));
+        }
       }
     } catch {}
   }
@@ -272,7 +694,7 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
       console.log(`[bridge] Extracted ${extracted.length} memories from response`);
       // Send content_replace so frontend shows clean text (without memory tags)
       fullText = cleanText;
-      try { ws.send(JSON.stringify({ type: 'content_replace', text: cleanText })); } catch {}
+      wsSend(JSON.stringify({ type: 'content_replace', text: cleanText }));
       // Fire-and-forget: save each extracted memory
       for (const mem of extracted) {
         saveAgentMemory(agentId, mem.key, mem.content, authToken);
@@ -280,8 +702,31 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
     }
   }
 
+  // POST token usage to worker API
+  if (usageData) {
+    try {
+      const usageHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) usageHeaders['Authorization'] = `Bearer ${authToken}`;
+      await fetch(`${WORKER_API_BASE}/usage`, {
+        method: 'POST',
+        headers: usageHeaders,
+        body: JSON.stringify({
+          agent_id: agentId || 'default',
+          conversation_id: conversationId,
+          input_tokens: usageData.input_tokens,
+          output_tokens: usageData.output_tokens,
+          cache_read_tokens: usageData.cache_read_tokens || 0,
+          cache_creation_tokens: usageData.cache_creation_tokens || 0,
+        }),
+      });
+      console.log(`[bridge] Posted usage for ${conversationId}: ${usageData.input_tokens}in/${usageData.output_tokens}out`);
+    } catch (err) {
+      console.error(`[bridge] Failed to post usage for ${conversationId}:`, err);
+    }
+  }
+
   // Signal completion
-  try { ws.send(JSON.stringify({ type: 'message_stop', conversationId })); } catch {}
+  wsSend(JSON.stringify({ type: 'message_stop', conversationId }));
 
   // Persist assistant response (clean text, without memory tags)
   if (fullText) {
@@ -295,6 +740,14 @@ async function handleChatMessage(ws: any, msg: IncomingMessage) {
       console.log(`[bridge] claude stderr for ${conversationId}:`, errText.slice(0, 200));
     }
   } catch {}
+
+  // Send heartbeat on completion too
+  if (agentId) {
+    fetch(`${WORKER_API_BASE}/agents/${agentId}/heartbeat`, {
+      method: 'POST',
+      headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : {},
+    }).catch(() => {});
+  }
 
   activeProcs.delete(conversationId);
   console.log(`[bridge] Response complete for ${conversationId} (${fullText.length} chars)`);
@@ -313,6 +766,7 @@ Bun.serve({
   websocket: {
     open(ws) {
       console.log('[bridge] Client connected');
+      activeWs = ws;
       ws.send(JSON.stringify({ type: 'connected' }));
     },
     async message(ws, raw) {
@@ -324,23 +778,57 @@ Bun.serve({
         return;
       }
 
-      if (msg.type === 'chat.send' || msg.type === 'chat.resume') {
+      if (msg.type === 'swarm.status') {
+        try {
+          await handleSwarmStatus();
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'error', message: String(err) }));
+        }
+      } else if (msg.type === 'swarm.init') {
+        try {
+          const topology = msg.topology || 'hierarchical-mesh';
+          const maxAgents = msg.maxAgents || 8;
+          await handleSwarmInit(topology, maxAgents, msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'error', message: String(err) }));
+        }
+      } else if (msg.type === 'swarm.stop') {
+        try {
+          await handleSwarmStop(msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'error', message: String(err) }));
+        }
+      } else if (msg.type === 'swarm.init.all') {
+        try {
+          const projects = (msg as any).projects || [];
+          await handleSwarmInitAll(projects, msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'error', message: String(err) }));
+        }
+      } else if (msg.type === 'deploy') {
+        try {
+          await handleDeploy();
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'deploy.done', success: false, error: String(err) }));
+        }
+      } else if (msg.type === 'chat.send' || msg.type === 'chat.resume') {
         if (!msg.conversationId || !msg.message) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Missing conversationId or message' }));
+          wsSend(JSON.stringify({ type: 'error', message: 'Missing conversationId or message' }));
           return;
         }
         try {
-          await handleChatMessage(ws, msg);
+          await handleChatMessage(msg);
         } catch (err) {
           console.error(`[bridge] Error:`, err);
-          ws.send(JSON.stringify({ type: 'error', message: String(err) }));
+          wsSend(JSON.stringify({ type: 'error', message: String(err) }));
         }
       } else {
-        ws.send(JSON.stringify({ type: 'error', message: `Unknown type: ${(msg as any).type}` }));
+        wsSend(JSON.stringify({ type: 'error', message: `Unknown type: ${(msg as any).type}` }));
       }
     },
     close(ws) {
       console.log('[bridge] Client disconnected');
+      if (activeWs === ws) activeWs = null;
     },
   },
 });
@@ -349,14 +837,43 @@ Bun.serve({
 
 let obsidianSync: ObsidianSync | null = null;
 
-const authToken = process.env.JARVIS_AUTH_TOKEN;
-if (authToken) {
-  obsidianSync = new ObsidianSync(authToken);
-  obsidianSync.start();
-  console.log('[bridge] Obsidian sync started');
-} else {
-  console.log('[bridge] Obsidian sync disabled — set JARVIS_AUTH_TOKEN');
+async function initObsidianSync() {
+  // Try existing token first, then auto-login with passphrase
+  let token = process.env.JARVIS_AUTH_TOKEN;
+
+  if (!token && process.env.JARVIS_PASSPHRASE) {
+    try {
+      const res = await fetch(`${WORKER_API_BASE}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passphrase: process.env.JARVIS_PASSPHRASE }),
+      });
+      if (res.ok) {
+        const data = await res.json() as { token: string };
+        token = data.token;
+        console.log('[bridge] Auto-logged in for Obsidian sync');
+      } else {
+        console.error('[bridge] Auto-login failed:', res.status);
+      }
+    } catch (err) {
+      console.error('[bridge] Auto-login error:', err);
+    }
+  }
+
+  if (token) {
+    obsidianSync = new ObsidianSync(token, process.env.JARVIS_PASSPHRASE || null);
+    try {
+      obsidianSync.start();
+      console.log('[bridge] Obsidian sync started');
+    } catch (err) {
+      console.error('[bridge] Obsidian sync failed to start:', err);
+    }
+  } else {
+    console.log('[bridge] Obsidian sync disabled — set JARVIS_PASSPHRASE or JARVIS_AUTH_TOKEN');
+  }
 }
+
+initObsidianSync();
 
 // Cleanup
 function shutdown() {
