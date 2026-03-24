@@ -17,14 +17,53 @@ agentRoutes.get('/', async (c) => {
 
   const { results } = await c.env.DB.prepare(sql).bind(...params).all();
 
-  // Parse tags + skills from JSON string
-  const agents = (results || []).map((a: Record<string, unknown>) => ({
-    ...a,
-    tags: typeof a.tags === 'string' ? JSON.parse(a.tags as string) : a.tags,
-    skills: typeof a.skills === 'string' ? JSON.parse(a.skills as string) : (a.skills || []),
-  }));
+  const now = new Date().toISOString();
+  const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+
+  // Parse tags + skills, and compute effective status based on heartbeat staleness
+  const agents = (results || []).map((a: Record<string, unknown>) => {
+    const heartbeat = a.last_heartbeat_at as string | null;
+    const isStale = a.status === 'working' && (!heartbeat || heartbeat < fiveMinAgo);
+    return {
+      ...a,
+      tags: typeof a.tags === 'string' ? JSON.parse(a.tags as string) : a.tags,
+      skills: typeof a.skills === 'string' ? JSON.parse(a.skills as string) : (a.skills || []),
+      is_stale: isStale,
+      effective_status: isStale ? 'stale' : a.status,
+    };
+  });
 
   return c.json(agents);
+});
+
+// GET /api/agents/summary — aggregate counts for dashboard stat cards (must be before /:id)
+agentRoutes.get('/summary', async (c) => {
+  const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+
+  const { results } = await c.env.DB.prepare('SELECT id, status, last_heartbeat_at FROM agents').all();
+  const agents = results || [];
+
+  let total = 0, working = 0, idle = 0, stale = 0, error = 0;
+  for (const a of agents) {
+    total++;
+    const heartbeat = a.last_heartbeat_at as string | null;
+    const isStale = a.status === 'working' && (!heartbeat || heartbeat < fiveMinAgo);
+    if (isStale) { stale++; }
+    else if (a.status === 'working') { working++; }
+    else if (a.status === 'idle') { idle++; }
+    else if (a.status === 'error') { error++; }
+  }
+
+  return c.json({ total, working, idle, stale, error });
+});
+
+// POST /api/agents/purge-stale — reset stale "working" agents to idle (must be before /:id)
+agentRoutes.post('/purge-stale', async (c) => {
+  const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const { meta } = await c.env.DB.prepare(
+    `UPDATE agents SET status = 'idle' WHERE status = 'working' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < ?)`
+  ).bind(fiveMinAgo).run();
+  return c.json({ success: true, updated: meta?.changes || 0 });
 });
 
 // GET /api/agents/:id
@@ -110,6 +149,30 @@ agentRoutes.patch('/:id', async (c) => {
     tags: typeof agent.tags === 'string' ? JSON.parse(agent.tags as string) : agent.tags,
     skills: typeof agent.skills === 'string' ? JSON.parse(agent.skills as string) : agent.skills,
   });
+});
+
+// POST /api/agents/:id/heartbeat
+agentRoutes.post('/:id/heartbeat', async (c) => {
+  const id = c.req.param('id');
+  const now = new Date().toISOString();
+
+  // Optionally accept status, current_task, completed_tasks, total_tasks in body
+  let body: Record<string, unknown> = {};
+  try { body = await c.req.json(); } catch { /* empty body is fine */ }
+
+  const sets: string[] = ['last_heartbeat_at = ?'];
+  const params: unknown[] = [now];
+
+  if (body.status !== undefined) { sets.push('status = ?'); params.push(body.status); }
+  if (body.current_task !== undefined) { sets.push('current_task = ?'); params.push(body.current_task); }
+  if (body.completed_tasks !== undefined) { sets.push('completed_tasks = ?'); params.push(body.completed_tasks); }
+  if (body.total_tasks !== undefined) { sets.push('total_tasks = ?'); params.push(body.total_tasks); }
+  if (body.memory_usage !== undefined) { sets.push('memory_usage = ?'); params.push(body.memory_usage); }
+  if (body.cpu_usage !== undefined) { sets.push('cpu_usage = ?'); params.push(body.cpu_usage); }
+
+  params.push(id);
+  await c.env.DB.prepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).bind(...params).run();
+  return c.json({ success: true });
 });
 
 // POST /api/agents/:id/signal
