@@ -23,6 +23,7 @@ import {
 import { bus } from './event-bus';
 import { loopGuard } from './loop-guard';
 import { TraceCollector } from './trace-collector';
+import { OpenClawGateway } from './openclaw-gateway';
 
 const PORT = 18790;
 const CLAUDE_BIN = process.env.CLAUDE_BIN || `${process.env.HOME}/.local/bin/claude`;
@@ -2128,6 +2129,26 @@ async function initObsidianSync() {
 
 initObsidianSync();
 
+// ─── OpenClaw Gateway (Telegram) ────────────────────────────────────
+
+let openclawGateway: OpenClawGateway | null = null;
+
+function initOpenClawGateway() {
+  openclawGateway = new OpenClawGateway({
+    onDashboardEvent: (data: string) => wsSend(data),
+    authToken: process.env.JARVIS_AUTH_TOKEN,
+    getVaultKnowledge: () => obsidianSync?.getCachedKnowledge() || '',
+  });
+
+  try {
+    openclawGateway.start();
+  } catch (err) {
+    console.warn('[OpenClaw] Gateway failed to start — Telegram integration unavailable:', err);
+  }
+}
+
+initOpenClawGateway();
+
 // ─── Memory System ──────────────────────────────────────────────────
 
 console.log('[Memory] ConversationMemory and MemoryRetrieval modules initialized');
@@ -2138,6 +2159,7 @@ console.log('[Memory] Relevant memories will be injected into prompts via <obsid
 function shutdown() {
   console.log('\n[bridge] Shutting down...');
   obsidianSync?.stop();
+  openclawGateway?.stop();
 
   // Stop all agent heartbeat intervals
   for (const agentId of heartbeatIntervals.keys()) {
