@@ -1727,8 +1727,8 @@ async function handleChatMessage(msg: IncomingMessage) {
 
     // Save exchange to Obsidian Vault Conversations/
     try {
-      saveExchange(conversationId, message, fullText);
-      console.log(`[Memory] Saved conversation exchange to Obsidian vault for ${conversationId}`);
+      saveExchange(conversationId, message, fullText, resolvedChannel);
+      console.log(`[Memory] Saved conversation exchange to Obsidian vault for ${conversationId} (channel: ${resolvedChannel})`);
     } catch (err) {
       console.error(`[Memory] Failed to save exchange to Obsidian vault:`, err);
     }

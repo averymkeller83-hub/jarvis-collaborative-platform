@@ -368,7 +368,7 @@ export class OpenClawGateway {
 
       // Save exchange to Obsidian memory with channel: telegram tag
       try {
-        saveExchange(conversationId, text, cleanResponse);
+        saveExchange(conversationId, text, cleanResponse, 'telegram');
         console.log(`[OpenClaw] Saved telegram exchange to Obsidian vault for ${conversationId}`);
       } catch (err) {
         console.error('[OpenClaw] Failed to save exchange to Obsidian:', err);

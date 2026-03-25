@@ -90,9 +90,9 @@ export function getJarvisSystemPrompt(context: JarvisPromptContext = {}): string
     parts.push(CHANNEL_INSTRUCTIONS[context.channel]);
   }
 
-  // Inject memory context
+  // Inject memory context (cross-channel: voice, chat, telegram all unified)
   if (context.memories) {
-    parts.push(`\n\n## Relevant Memories\nThe following are memories from past conversations across all channels. Reference them naturally when relevant.\n\n${context.memories}`);
+    parts.push(`\n\n## Relevant Memories\nThe following are memories from past conversations across all channels (voice, chat, Telegram). Memories tagged with a channel source indicate where the conversation took place. When referencing cross-channel context, mention it naturally — e.g., "As you mentioned on Telegram earlier..." or "From our voice chat this morning..." — but only when it adds genuine value.\n\n${context.memories}`);
   }
 
   // Inject active agent context
