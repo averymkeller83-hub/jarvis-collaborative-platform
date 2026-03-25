@@ -230,6 +230,7 @@ export function Maestro() {
                                   session.id === selectedSessionId ? null : session.id
                                 )
                               }
+                              webServerUrl={status?.webServerUrl}
                             />
                           </motion.div>
                         ))}
