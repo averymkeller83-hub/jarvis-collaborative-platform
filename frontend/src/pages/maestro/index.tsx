@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Filter,
   ChevronDown,
+  TerminalSquare,
 } from 'lucide-react';
 import { GlassPanel } from '@/components/common';
 import { Header } from '@/components/layout';
@@ -20,6 +21,7 @@ import { cn } from '@/lib/utils';
 import { SessionCard, getToolTypeLabel } from './components/session-card';
 import { SessionDetail } from './components/session-detail';
 import { StatsCards } from './components/stats-cards';
+import { QuickCommandModal } from './components/quick-command-modal';
 
 // ─── Animation Variants ─────────────────────────────────────────────
 
@@ -92,6 +94,20 @@ export function Maestro() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [agentTypeFilter, setAgentTypeFilter] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [quickCommandOpen, setQuickCommandOpen] = useState(false);
+
+  // Keyboard shortcut: Cmd/Ctrl+K to open Quick Command
+  const handleGlobalKeyDown = useCallback((e: KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      e.preventDefault();
+      setQuickCommandOpen((prev) => !prev);
+    }
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [handleGlobalKeyDown]);
 
   const isRunning = status?.running ?? false;
   const sessionList: MaestroSession[] = Array.isArray(sessions) ? sessions : [];
@@ -147,6 +163,19 @@ export function Maestro() {
               </div>
 
               <div className="flex items-center gap-3">
+                {/* Quick Command Button */}
+                <button
+                  onClick={() => setQuickCommandOpen(true)}
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white/[0.06] border border-white/[0.08] text-white/60 hover:text-white/90 hover:bg-white/[0.1] transition-colors text-sm"
+                  title="Quick Command (⌘K)"
+                >
+                  <TerminalSquare className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Quick Command</span>
+                  <kbd className="hidden sm:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] text-white/30 bg-white/[0.06] border border-white/[0.06] ml-1">
+                    ⌘K
+                  </kbd>
+                </button>
+
                 {/* Status Indicator */}
                 <div className="flex items-center gap-2">
                   <div className={cn(
@@ -256,6 +285,13 @@ export function Maestro() {
           </motion.div>
         </motion.div>
       </div>
+
+      {/* Quick Command Modal */}
+      <QuickCommandModal
+        open={quickCommandOpen}
+        onClose={() => setQuickCommandOpen(false)}
+        sessions={sessionList}
+      />
     </div>
   );
 }
