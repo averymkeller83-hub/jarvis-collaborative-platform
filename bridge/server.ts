@@ -13,6 +13,24 @@ import { getRelevantMemories } from './memory-retrieval';
 import { getJarvisSystemPrompt } from './jarvis-identity';
 import type { JarvisPromptContext } from './jarvis-identity';
 import {
+  executeAction,
+  getPendingConfirmations,
+  approveConfirmation,
+  denyConfirmation,
+  isDangerousCommand,
+  type AutomationFunctionName,
+  type AutomationResult,
+  type PendingConfirmation,
+} from './desktop-automation';
+import {
+  parseToolCalls,
+  detectIntent,
+  executeActions,
+  formatResults,
+  getAutomationSystemPrompt,
+  type ActionExecutionResult,
+} from './automation-parser';
+import {
   getMaestroSessions,
   getMaestroSettings,
   getMaestroSessionHistory,
@@ -20,6 +38,8 @@ import {
   discoverMaestroWebServer,
   proxyToMaestro,
 } from './maestro-connector';
+import { existsSync, appendFileSync, mkdirSync, writeFileSync } from 'fs';
+import { join, dirname } from 'path';
 import { bus } from './event-bus';
 import { loopGuard } from './loop-guard';
 import { TraceCollector } from './trace-collector';
@@ -80,7 +100,7 @@ function wsSend(data: string) {
 }
 
 interface IncomingMessage {
-  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy' | 'research.deploy' | 'team.command';
+  type: 'chat.send' | 'chat.resume' | 'swarm.status' | 'swarm.init' | 'swarm.init.all' | 'swarm.stop' | 'deploy' | 'research.deploy' | 'team.command' | 'desktop_action' | 'confirmation_response';
   conversationId: string;
   message: string;
   authToken?: string;
@@ -98,6 +118,12 @@ interface IncomingMessage {
   projectId?: string;
   command?: string;
   agentIds?: string[];
+  /** Desktop automation fields */
+  action?: string;
+  params?: Record<string, unknown>;
+  /** Confirmation response fields */
+  confirmationId?: string;
+  approved?: boolean;
 }
 
 // ─── Persistence ─────────────────────────────────────────────────────
@@ -1469,7 +1495,9 @@ async function handleChatMessage(msg: IncomingMessage) {
   // Layer on any client-provided system prompt override (for custom agents) and vault knowledge
   const clientOverride = systemPromptMap.get(conversationId) || '';
   const vaultContext = obsidianSync?.getCachedKnowledge() || '';
+  const automationPrompt = getAutomationSystemPrompt();
   const enhancedSystemPrompt = jarvisBasePrompt
+    + `\n\n${automationPrompt}`
     + (clientOverride ? `\n\n## Additional Instructions\n${clientOverride}` : '')
     + vaultContext
     + MEMORY_EXTRACTION_INSTRUCTION;
@@ -1692,6 +1720,24 @@ async function handleChatMessage(msg: IncomingMessage) {
         agent_id: agentId,
         metadata: { memory_keys: extracted.map(m => m.key), conversation_id: conversationId },
       }, authToken);
+    }
+  }
+
+  // ── Automation: detect and execute tool calls from Claude's response ──
+  if (fullText) {
+    try {
+      const automationResult = await processAutomationFromResponse(fullText, authToken);
+      if (automationResult.hadActions) {
+        console.log(`[Automation] Executed actions from Claude response: ${automationResult.summary.slice(0, 100)}`);
+        // Send the automation summary as a follow-up message
+        wsSend(JSON.stringify({
+          type: 'automation_summary',
+          summary: automationResult.summary,
+          timestamp: new Date().toISOString(),
+        }));
+      }
+    } catch (err) {
+      console.error('[Automation] Error processing tool calls from response:', err);
     }
   }
 
@@ -1990,6 +2036,247 @@ async function handleTeamCommand(projectId: string, command: string, agentIds?: 
   }));
 }
 
+// ─── Desktop Automation ──────────────────────────────────────────────
+
+const AUTOMATION_LOG_PATH = join(
+  process.env.HOME || '~',
+  'Documents',
+  'Obsidian Vault',
+  'Jarvis',
+  'Knowledge',
+  'automation-log.md',
+);
+
+/** Append an automation action to the Obsidian vault automation log */
+function appendAutomationLog(action: string, params: Record<string, unknown>, result: AutomationResult): void {
+  try {
+    const dir = dirname(AUTOMATION_LOG_PATH);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+
+    const timestamp = new Date().toISOString();
+    const status = result.success ? 'success' : 'failed';
+    const detail = result.success
+      ? (typeof result.result === 'string' ? result.result : JSON.stringify(result.result))
+      : (result.error || 'Unknown error');
+
+    const entry = `\n| ${timestamp} | \`${action}\` | ${status} | ${detail.slice(0, 120).replace(/\|/g, '\\|')} |`;
+
+    if (!existsSync(AUTOMATION_LOG_PATH)) {
+      writeFileSync(AUTOMATION_LOG_PATH, `---
+type: reference
+title: JARVIS Automation Log
+created: ${new Date().toISOString().split('T')[0]}
+tags:
+  - automation
+  - log
+related:
+  - '[[desktop-automation]]'
+---
+
+# JARVIS Automation Log
+
+| Timestamp | Action | Status | Detail |
+|-----------|--------|--------|--------|${entry}
+`, 'utf-8');
+    } else {
+      appendFileSync(AUTOMATION_LOG_PATH, entry + '\n', 'utf-8');
+    }
+  } catch (err) {
+    console.error('[Automation] Failed to write automation log:', err);
+  }
+}
+
+/** Handle a direct desktop_action WebSocket message */
+async function handleDesktopAction(
+  action: string,
+  params: Record<string, unknown>,
+  authToken?: string,
+): Promise<void> {
+  console.log(`[Automation] Executing desktop action: ${action}`, params);
+
+  wsSend(JSON.stringify({
+    type: 'automation_started',
+    action,
+    params,
+    timestamp: new Date().toISOString(),
+  }));
+
+  const result = await executeAction(action as AutomationFunctionName, params);
+
+  // Log to Worker API as an activity
+  logActivity({
+    activity_type: 'automation',
+    title: `Desktop: ${action}`,
+    severity: result.success ? 'info' : 'warning',
+    description: result.success
+      ? `Executed ${action}: ${typeof result.result === 'string' ? result.result : JSON.stringify(result.result)?.slice(0, 200)}`
+      : `Failed ${action}: ${result.error}`,
+    actor_type: 'system',
+    actor_name: 'JARVIS',
+    metadata: { action, params, success: result.success },
+  }, authToken);
+
+  // Save to Obsidian automation log
+  appendAutomationLog(action, params, result);
+
+  wsSend(JSON.stringify({
+    type: 'automation_result',
+    action,
+    params,
+    result,
+    timestamp: new Date().toISOString(),
+  }));
+}
+
+/** Handle confirmation response for dangerous actions */
+async function handleConfirmationResponse(
+  confirmationId: string,
+  approved: boolean,
+  authToken?: string,
+): Promise<void> {
+  if (approved) {
+    const item = approveConfirmation(confirmationId);
+    if (!item) {
+      wsSend(JSON.stringify({ type: 'error', message: `Confirmation ${confirmationId} not found or already handled` }));
+      return;
+    }
+    console.log(`[Automation] Confirmed: ${item.action} — ${item.command}`);
+
+    // Execute the originally blocked action directly (bypass safety for approved command)
+    let result: AutomationResult;
+    if (item.action === 'runTerminalCommand') {
+      // Run the command directly using Bun.spawn since it was already confirmed
+      try {
+        const cwd = item.params.cwd as string | undefined;
+        const proc = Bun.spawn(['bash', '-c', item.command], {
+          stdout: 'pipe',
+          stderr: 'pipe',
+          cwd,
+        });
+        const stdout = await new Response(proc.stdout).text();
+        const stderr = await new Response(proc.stderr).text();
+        const exitCode = await proc.exited;
+        result = {
+          success: exitCode === 0,
+          result: { stdout: stdout.trim(), stderr: stderr.trim(), exitCode },
+          error: exitCode !== 0 ? (stderr.trim() || `Command exited with code ${exitCode}`) : undefined,
+        };
+      } catch (err: unknown) {
+        result = { success: false, error: (err as Error).message };
+      }
+    } else {
+      result = await executeAction(item.action as AutomationFunctionName, item.params);
+    }
+
+    logActivity({
+      activity_type: 'automation',
+      title: `Desktop (confirmed): ${item.action}`,
+      severity: result.success ? 'info' : 'warning',
+      description: `Confirmed and executed ${item.action}: ${item.command}`,
+      actor_type: 'system',
+      actor_name: 'JARVIS',
+      metadata: { action: item.action, command: item.command, confirmed: true },
+    }, authToken);
+
+    appendAutomationLog(item.action, item.params, result);
+
+    wsSend(JSON.stringify({
+      type: 'automation_result',
+      action: item.action,
+      params: item.params,
+      result,
+      confirmed: true,
+      timestamp: new Date().toISOString(),
+    }));
+  } else {
+    const denied = denyConfirmation(confirmationId);
+    wsSend(JSON.stringify({
+      type: 'automation_result',
+      action: 'denied',
+      result: { success: false, error: 'Action denied by user' },
+      confirmationId,
+      timestamp: new Date().toISOString(),
+    }));
+    if (denied) {
+      logActivity({
+        activity_type: 'automation',
+        title: 'Desktop action denied',
+        severity: 'info',
+        description: `User denied automation action (confirmation ${confirmationId})`,
+        actor_type: 'user',
+        actor_name: 'User',
+        metadata: { confirmationId },
+      }, authToken);
+    }
+  }
+}
+
+/** Process automation tool calls from Claude's response and stream results back */
+async function processAutomationFromResponse(
+  responseText: string,
+  authToken?: string,
+): Promise<{ hadActions: boolean; summary: string }> {
+  const toolCalls = parseToolCalls(responseText);
+  if (toolCalls.length === 0) {
+    return { hadActions: false, summary: '' };
+  }
+
+  console.log(`[Automation] Detected ${toolCalls.length} tool call(s) in Claude response`);
+
+  const allResults: ActionExecutionResult[] = [];
+
+  for (const call of toolCalls) {
+    wsSend(JSON.stringify({
+      type: 'automation_started',
+      action: call.action,
+      params: call.params,
+      timestamp: new Date().toISOString(),
+    }));
+
+    const result = await executeAction(call.action, call.params);
+    allResults.push({ action: call.action, params: call.params, result });
+
+    // Check if this returned a confirmation requirement
+    if (!result.success && (result.result as any)?.confirmationRequired) {
+      const confirmation = result.result as { confirmationId: string; command: string };
+      wsSend(JSON.stringify({
+        type: 'confirmation_required',
+        confirmationId: confirmation.confirmationId,
+        action: call.action,
+        command: confirmation.command,
+        params: call.params,
+        timestamp: new Date().toISOString(),
+      }));
+    } else {
+      wsSend(JSON.stringify({
+        type: 'automation_result',
+        action: call.action,
+        params: call.params,
+        result,
+        timestamp: new Date().toISOString(),
+      }));
+    }
+
+    // Log each action
+    logActivity({
+      activity_type: 'automation',
+      title: `Desktop: ${call.action}`,
+      severity: result.success ? 'info' : 'warning',
+      description: result.success
+        ? `Executed ${call.action}: ${typeof result.result === 'string' ? result.result : JSON.stringify(result.result)?.slice(0, 200)}`
+        : `Failed ${call.action}: ${result.error}`,
+      actor_type: 'system',
+      actor_name: 'JARVIS',
+      metadata: { action: call.action, params: call.params, success: result.success },
+    }, authToken);
+
+    appendAutomationLog(call.action, call.params, result);
+  }
+
+  const summary = formatResults(allResults);
+  return { hadActions: true, summary };
+}
+
 console.log(`[bridge] Claude bridge starting on ws://127.0.0.1:${PORT}`);
 console.log(`[bridge] Maestro HTTP routes available at http://127.0.0.1:${PORT}/maestro/*`);
 
@@ -2064,6 +2351,26 @@ Bun.serve({
           await handleTeamCommand(msg.projectId!, msg.command!, msg.agentIds, msg.authToken);
         } catch (err) {
           wsSend(JSON.stringify({ type: 'team.command.error', message: String(err) }));
+        }
+      } else if (msg.type === 'desktop_action') {
+        if (!msg.action) {
+          wsSend(JSON.stringify({ type: 'error', message: 'Missing action for desktop_action' }));
+          return;
+        }
+        try {
+          await handleDesktopAction(msg.action, msg.params || {}, msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'automation_result', action: msg.action, result: { success: false, error: String(err) } }));
+        }
+      } else if (msg.type === 'confirmation_response') {
+        if (!msg.confirmationId) {
+          wsSend(JSON.stringify({ type: 'error', message: 'Missing confirmationId for confirmation_response' }));
+          return;
+        }
+        try {
+          await handleConfirmationResponse(msg.confirmationId, msg.approved ?? false, msg.authToken);
+        } catch (err) {
+          wsSend(JSON.stringify({ type: 'error', message: String(err) }));
         }
       } else if (msg.type === 'chat.send' || msg.type === 'chat.resume') {
         if (!msg.conversationId || !msg.message) {
