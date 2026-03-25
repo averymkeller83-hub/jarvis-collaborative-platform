@@ -9,3 +9,4 @@ export * from './memory';
 export * from './telegram';
 export * from './research';
 export * from './notification';
+export * from './maestro';
