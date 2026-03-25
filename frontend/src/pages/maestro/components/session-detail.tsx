@@ -1,10 +1,10 @@
 import { useState, useRef, useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import {
   X,
   Send,
-  Square,
+  StopCircle,
   AlertCircle,
   CheckCircle2,
   XCircle,
@@ -12,10 +12,14 @@ import {
   Wand2,
 } from 'lucide-react';
 import { GlassPanel } from '@/components/common';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import {
   useMaestroSessionDetail,
   useMaestroSessionHistory,
+  useSendMaestroCommand,
+  useInterruptMaestroSession,
 } from '@/hooks/use-maestro';
+import { toast } from '@/lib/use-toast';
 import type { MaestroLog, MaestroHistoryEntry } from '@/types/maestro';
 import { cn } from '@/lib/utils';
 import { getToolTypeLabel, toolTypeColors } from './session-card';
@@ -61,9 +65,45 @@ interface SessionDetailProps {
 export function SessionDetail({ sessionId, onClose }: SessionDetailProps) {
   const { data: detail, isLoading: detailLoading, error: detailError } = useMaestroSessionDetail(sessionId);
   const { data: history, isLoading: historyLoading } = useMaestroSessionHistory(sessionId);
+  const sendCommand = useSendMaestroCommand();
+  const interruptSession = useInterruptMaestroSession();
   const [activeTab, setActiveTab] = useState<'logs' | 'history' | 'info'>('logs');
+  const [commandInput, setCommandInput] = useState('');
+  const [showInterruptConfirm, setShowInterruptConfirm] = useState(false);
   const logsEndRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
+
+  const isIdle = detail?.state === 'idle';
+  const isThinking = detail?.state === 'thinking';
+
+  const handleSendCommand = () => {
+    const trimmed = commandInput.trim();
+    if (!trimmed || !isIdle) return;
+    sendCommand.mutate(
+      { sessionId, command: trimmed },
+      {
+        onSuccess: () => {
+          toast.success('Command sent', `Command sent to ${detail?.name || 'session'}`);
+          setCommandInput('');
+        },
+        onError: (err) => {
+          toast.error('Failed to send command', err instanceof Error ? err.message : 'Unknown error');
+        },
+      }
+    );
+  };
+
+  const handleInterrupt = () => {
+    setShowInterruptConfirm(false);
+    interruptSession.mutate(sessionId, {
+      onSuccess: () => {
+        toast.success('Session interrupted', `${detail?.name || 'Session'} was interrupted`);
+      },
+      onError: (err) => {
+        toast.error('Failed to interrupt', err instanceof Error ? err.message : 'Unknown error');
+      },
+    });
+  };
 
   useEffect(() => {
     if (activeTab === 'logs' && logsEndRef.current) {
@@ -98,9 +138,30 @@ export function SessionDetail({ sessionId, onClose }: SessionDetailProps) {
               </span>
             )}
           </div>
-          <button onClick={onClose} className="p-1.5 rounded-md hover:bg-white/[0.08] text-white/40 hover:text-white/70 transition-colors">
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <AnimatePresence>
+              {isThinking && (
+                <motion.button
+                  initial={{ opacity: 0, scale: 0.8 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.8 }}
+                  onClick={() => setShowInterruptConfirm(true)}
+                  disabled={interruptSession.isPending}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-red-500/20 text-red-400 border border-red-500/30 hover:bg-red-500/30 transition-colors text-xs font-medium disabled:opacity-50"
+                >
+                  {interruptSession.isPending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <StopCircle className="w-3.5 h-3.5" />
+                  )}
+                  Interrupt
+                </motion.button>
+              )}
+            </AnimatePresence>
+            <button onClick={onClose} className="p-1.5 rounded-md hover:bg-white/[0.08] text-white/40 hover:text-white/70 transition-colors">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Tabs */}
@@ -213,14 +274,18 @@ export function SessionDetail({ sessionId, onClose }: SessionDetailProps) {
                     </>
                   )}
 
-                  {/* Placeholder action buttons for Phase 04 */}
+                  {/* Action buttons */}
                   <div className="pt-3 border-t border-white/[0.06] space-y-2">
-                    <button disabled className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-blue-500/10 text-blue-400/50 text-xs cursor-not-allowed">
-                      <Send className="w-3.5 h-3.5" /> Send Command
-                    </button>
-                    <button disabled className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-red-500/10 text-red-400/50 text-xs cursor-not-allowed">
-                      <Square className="w-3.5 h-3.5" /> Interrupt
-                    </button>
+                    {isThinking && (
+                      <button
+                        onClick={() => setShowInterruptConfirm(true)}
+                        disabled={interruptSession.isPending}
+                        className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-red-500/20 text-red-400 border border-red-500/30 hover:bg-red-500/30 text-xs font-medium transition-colors disabled:opacity-50"
+                      >
+                        {interruptSession.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <StopCircle className="w-3.5 h-3.5" />}
+                        Interrupt Session
+                      </button>
+                    )}
                     <button disabled className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-white/[0.06] text-white/30 text-xs cursor-not-allowed">
                       <Wand2 className="w-3.5 h-3.5" /> View in Maestro
                     </button>
@@ -230,7 +295,62 @@ export function SessionDetail({ sessionId, onClose }: SessionDetailProps) {
             </>
           )}
         </div>
+        {/* Command Input Bar */}
+        {detail && (
+          <div className="p-3 border-t border-white/[0.06]">
+            <div
+              className="flex items-center gap-2"
+              title={!isIdle ? `Cannot send commands while session is ${detail.state}` : undefined}
+            >
+              <input
+                type="text"
+                value={commandInput}
+                onChange={(e) => setCommandInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSendCommand();
+                  }
+                }}
+                placeholder={isIdle ? 'Send a command to this session...' : `Session is ${detail.state}...`}
+                disabled={!isIdle || sendCommand.isPending}
+                className={cn(
+                  'flex-1 px-3 py-2 bg-white/[0.06] border border-white/[0.1] rounded-lg text-sm text-white placeholder:text-white/30',
+                  'focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/30 focus:bg-white/[0.1] transition-all',
+                  (!isIdle || sendCommand.isPending) && 'opacity-50 cursor-not-allowed'
+                )}
+              />
+              <button
+                onClick={handleSendCommand}
+                disabled={!isIdle || !commandInput.trim() || sendCommand.isPending}
+                className={cn(
+                  'p-2 rounded-lg transition-colors flex-shrink-0',
+                  isIdle && commandInput.trim()
+                    ? 'bg-blue-500/20 text-blue-400 hover:bg-blue-500/30 border border-blue-500/30'
+                    : 'bg-white/[0.06] text-white/20 cursor-not-allowed'
+                )}
+              >
+                {sendCommand.isPending ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </GlassPanel>
+
+      {/* Interrupt Confirmation Dialog */}
+      <ConfirmDialog
+        open={showInterruptConfirm}
+        onClose={() => setShowInterruptConfirm(false)}
+        onConfirm={handleInterrupt}
+        title="Interrupt Session"
+        description={`Are you sure you want to interrupt "${detail?.name || 'this session'}"? This will stop the current operation.`}
+        confirmLabel="Interrupt"
+        confirmVariant="destructive"
+      />
     </motion.div>
   );
 }
