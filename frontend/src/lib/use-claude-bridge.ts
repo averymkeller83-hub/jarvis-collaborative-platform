@@ -104,6 +104,13 @@ export interface TeamCommandResult {
   message?: string;
 }
 
+export interface TelegramNotification {
+  from?: string;
+  text: string;
+  chat_id: string;
+  timestamp: string;
+}
+
 export interface UseClaudeBridgeReturn {
   isAvailable: boolean;
   status: Status;
@@ -143,6 +150,11 @@ export interface UseClaudeBridgeReturn {
   sendTeamCommand: (projectId: string, command: string, agentIds?: string[]) => void;
   teamCommandResult: TeamCommandResult | null;
   teamCommandSending: boolean;
+  /** OpenClaw gateway connection status */
+  openClawConnected: boolean;
+  /** Latest Telegram notification from OpenClaw bridge */
+  telegramNotifications: TelegramNotification[];
+  clearTelegramNotifications: () => void;
 }
 
 export function useClaudeBridge(): UseClaudeBridgeReturn {
@@ -169,6 +181,8 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   // Team command state
   const [teamCommandResult, setTeamCommandResult] = useState<TeamCommandResult | null>(null);
   const [teamCommandSending, setTeamCommandSending] = useState(false);
+  const [openClawConnected, setOpenClawConnected] = useState(false);
+  const [telegramNotifications, setTelegramNotifications] = useState<TelegramNotification[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -456,6 +470,25 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
         return;
       }
 
+      // ─── OpenClaw / Telegram Events ─────────────────────────────────
+      if (data.type === 'openclaw_status') {
+        setOpenClawConnected(!!data.connected);
+        return;
+      }
+
+      if (data.type === 'telegram_message') {
+        setTelegramNotifications((prev) => [
+          ...prev.slice(-19),
+          {
+            from: data.from,
+            text: data.text,
+            chat_id: data.chat_id,
+            timestamp: data.timestamp,
+          },
+        ]);
+        return;
+      }
+
       if (data.type === 'memory_context') {
         setMemoryContext(data.context || null);
         return;
@@ -594,6 +627,10 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     [status],
   );
 
+  const clearTelegramNotifications = useCallback(() => {
+    setTelegramNotifications([]);
+  }, []);
+
   const retry = useCallback(() => {
     connect();
   }, [connect]);
@@ -633,5 +670,9 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     sendTeamCommand,
     teamCommandResult,
     teamCommandSending,
+    // OpenClaw / Telegram
+    openClawConnected,
+    telegramNotifications,
+    clearTelegramNotifications,
   };
 }
