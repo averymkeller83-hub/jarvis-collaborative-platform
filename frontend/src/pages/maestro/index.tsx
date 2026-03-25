@@ -4,14 +4,11 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Wand2,
   Layers,
-  Zap,
-  Clock,
-  Play,
   RefreshCw,
   Filter,
   ChevronDown,
 } from 'lucide-react';
-import { GlassPanel, GlassCard } from '@/components/common';
+import { GlassPanel } from '@/components/common';
 import { Header } from '@/components/layout';
 import {
   useMaestroStatus,
@@ -22,6 +19,7 @@ import type { MaestroSession } from '@/types/maestro';
 import { cn } from '@/lib/utils';
 import { SessionCard, getToolTypeLabel } from './components/session-card';
 import { SessionDetail } from './components/session-detail';
+import { StatsCards } from './components/stats-cards';
 
 // ─── Animation Variants ─────────────────────────────────────────────
 
@@ -36,18 +34,6 @@ const item = {
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────
-
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms < 3600000) return `${(ms / 60000).toFixed(1)}m`;
-  return `${(ms / 3600000).toFixed(1)}h`;
-}
-
-function formatHours(ms: number): string {
-  return `${(ms / 3600000).toFixed(1)}h`;
-}
-
 
 function getStateSortOrder(state: string): number {
   switch (state) {
@@ -124,8 +110,6 @@ export function Maestro() {
     return list;
   }, [sessionList, agentTypeFilter]);
 
-  const activeSessions = sessionList.filter((s) => s.state !== 'idle');
-
   const handleRefresh = async () => {
     setIsRefreshing(true);
     await queryClient.invalidateQueries({ queryKey: ['maestro'] });
@@ -190,77 +174,7 @@ export function Maestro() {
           </motion.div>
 
           {/* ── Stats Cards ─────────────────────────────────────── */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <motion.div variants={item}>
-              <GlassCard className="!p-5">
-                <div className="flex items-start justify-between">
-                  <div className="flex-1">
-                    <p className="text-sm text-white/50 mb-1">Sessions</p>
-                    <p className="text-3xl font-bold text-white">{sessionList.length}</p>
-                    <p className="text-xs text-white/40 mt-1">
-                      <span className="text-emerald-400">{activeSessions.length}</span> active
-                    </p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-blue-500/20">
-                    <Layers className="w-5 h-5 text-blue-400" />
-                  </div>
-                </div>
-              </GlassCard>
-            </motion.div>
-
-            <motion.div variants={item}>
-              <GlassCard className="!p-5">
-                <div className="flex items-start justify-between">
-                  <div className="flex-1">
-                    <p className="text-sm text-white/50 mb-1">Queries</p>
-                    <p className="text-3xl font-bold text-white">{stats?.queryEvents.total ?? 0}</p>
-                    <p className="text-xs text-white/40 mt-1">
-                      {stats ? formatHours(stats.queryEvents.totalDuration) : '0h'} total
-                    </p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-emerald-500/20">
-                    <Zap className="w-5 h-5 text-emerald-400" />
-                  </div>
-                </div>
-              </GlassCard>
-            </motion.div>
-
-            <motion.div variants={item}>
-              <GlassCard className="!p-5">
-                <div className="flex items-start justify-between">
-                  <div className="flex-1">
-                    <p className="text-sm text-white/50 mb-1">Auto Runs</p>
-                    <p className="text-3xl font-bold text-white">{stats?.autoRun.total ?? 0}</p>
-                    <p className="text-xs text-white/40 mt-1">
-                      {stats?.autoRun.completed ?? 0} / {stats?.autoRun.totalTasks ?? 0} tasks
-                    </p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-purple-500/20">
-                    <Play className="w-5 h-5 text-purple-400" />
-                  </div>
-                </div>
-              </GlassCard>
-            </motion.div>
-
-            <motion.div variants={item}>
-              <GlassCard className="!p-5">
-                <div className="flex items-start justify-between">
-                  <div className="flex-1">
-                    <p className="text-sm text-white/50 mb-1">Avg Session</p>
-                    <p className="text-3xl font-bold text-white">
-                      {stats ? formatDuration(stats.sessionLifecycle.avgDuration) : '0s'}
-                    </p>
-                    <p className="text-xs text-white/40 mt-1">
-                      {stats?.sessionLifecycle.total ?? 0} total
-                    </p>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-yellow-500/20">
-                    <Clock className="w-5 h-5 text-yellow-400" />
-                  </div>
-                </div>
-              </GlassCard>
-            </motion.div>
-          </div>
+          <StatsCards stats={stats} sessions={sessions} isLoading={false} />
 
           {/* ── Sessions + Detail Panel ─────────────────────────── */}
           <motion.div variants={item}>
