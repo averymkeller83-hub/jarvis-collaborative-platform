@@ -22,6 +22,7 @@ import { SessionCard, getToolTypeLabel } from './components/session-card';
 import { SessionDetail } from './components/session-detail';
 import { StatsCards } from './components/stats-cards';
 import { QuickCommandModal } from './components/quick-command-modal';
+import { ConnectionSettings } from './components/connection-settings';
 
 // ─── Animation Variants ─────────────────────────────────────────────
 
@@ -282,6 +283,11 @@ export function Maestro() {
                 )}
               </AnimatePresence>
             </div>
+          </motion.div>
+
+          {/* ── Connection Settings ───────────────────────────────── */}
+          <motion.div variants={item}>
+            <ConnectionSettings status={status} />
           </motion.div>
         </motion.div>
       </div>
