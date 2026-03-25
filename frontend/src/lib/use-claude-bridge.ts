@@ -111,6 +111,29 @@ export interface TelegramNotification {
   timestamp: string;
 }
 
+// ─── Desktop Automation Types ─────────────────────────────────────────
+
+export type AutomationActionStatus = 'pending' | 'executing' | 'done' | 'failed' | 'confirmation_required';
+
+export interface AutomationEvent {
+  id: string;
+  action: string;
+  params: Record<string, unknown>;
+  status: AutomationActionStatus;
+  result?: { success: boolean; result?: unknown; error?: string };
+  confirmationId?: string;
+  command?: string;
+  timestamp: string;
+}
+
+export interface AutomationConfirmation {
+  confirmationId: string;
+  action: string;
+  command: string;
+  params: Record<string, unknown>;
+  timestamp: string;
+}
+
 export interface UseClaudeBridgeReturn {
   isAvailable: boolean;
   status: Status;
@@ -155,6 +178,12 @@ export interface UseClaudeBridgeReturn {
   /** Latest Telegram notification from OpenClaw bridge */
   telegramNotifications: TelegramNotification[];
   clearTelegramNotifications: () => void;
+  /** Desktop automation events */
+  automationEvents: AutomationEvent[];
+  automationPendingConfirmation: AutomationConfirmation | null;
+  sendDesktopAction: (action: string, params: Record<string, unknown>) => void;
+  sendConfirmationResponse: (confirmationId: string, approved: boolean) => void;
+  clearAutomationEvents: () => void;
 }
 
 export function useClaudeBridge(): UseClaudeBridgeReturn {
@@ -183,6 +212,9 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   const [teamCommandSending, setTeamCommandSending] = useState(false);
   const [openClawConnected, setOpenClawConnected] = useState(false);
   const [telegramNotifications, setTelegramNotifications] = useState<TelegramNotification[]>([]);
+  // Desktop automation state
+  const [automationEvents, setAutomationEvents] = useState<AutomationEvent[]>([]);
+  const [automationPendingConfirmation, setAutomationPendingConfirmation] = useState<AutomationConfirmation | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -489,6 +521,82 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
         return;
       }
 
+      // ─── Desktop Automation Events ──────────────────────────────────
+      if (data.type === 'automation_started') {
+        const event: AutomationEvent = {
+          id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          action: data.action,
+          params: data.params || {},
+          status: 'executing',
+          timestamp: data.timestamp || new Date().toISOString(),
+        };
+        setAutomationEvents((prev) => [...prev.slice(-49), event]);
+        return;
+      }
+
+      if (data.type === 'confirmation_required') {
+        const confirmation: AutomationConfirmation = {
+          confirmationId: data.confirmationId,
+          action: data.action,
+          command: data.command,
+          params: data.params || {},
+          timestamp: data.timestamp || new Date().toISOString(),
+        };
+        setAutomationPendingConfirmation(confirmation);
+        const event: AutomationEvent = {
+          id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          action: data.action,
+          params: data.params || {},
+          status: 'confirmation_required',
+          confirmationId: data.confirmationId,
+          command: data.command,
+          timestamp: data.timestamp || new Date().toISOString(),
+        };
+        setAutomationEvents((prev) => [...prev.slice(-49), event]);
+        return;
+      }
+
+      if (data.type === 'automation_result') {
+        setAutomationEvents((prev) => {
+          // Try to update an existing executing event for this action
+          const idx = [...prev].reverse().findIndex(
+            (e) => e.action === data.action && (e.status === 'executing' || e.status === 'confirmation_required'),
+          );
+          if (idx !== -1) {
+            const realIdx = prev.length - 1 - idx;
+            const updated = [...prev];
+            updated[realIdx] = {
+              ...updated[realIdx],
+              status: data.result?.success ? 'done' : 'failed',
+              result: data.result,
+            };
+            return updated;
+          }
+          // If no matching event, add a new one
+          return [
+            ...prev.slice(-49),
+            {
+              id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              action: data.action,
+              params: data.params || {},
+              status: data.result?.success ? 'done' as const : 'failed' as const,
+              result: data.result,
+              timestamp: data.timestamp || new Date().toISOString(),
+            },
+          ];
+        });
+        // Clear pending confirmation if this was a confirmed action
+        if (data.confirmed) {
+          setAutomationPendingConfirmation(null);
+        }
+        return;
+      }
+
+      if (data.type === 'automation_summary') {
+        // Summary is informational — no state update needed
+        return;
+      }
+
       if (data.type === 'memory_context') {
         setMemoryContext(data.context || null);
         return;
@@ -631,6 +739,35 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     setTelegramNotifications([]);
   }, []);
 
+  const sendDesktopAction = useCallback(
+    (action: string, params: Record<string, unknown>) => {
+      if (!wsRef.current || status !== 'connected') return;
+      wsRef.current.send(JSON.stringify({ type: 'desktop_action', action, params }));
+    },
+    [status],
+  );
+
+  const sendConfirmationResponse = useCallback(
+    (confirmationId: string, approved: boolean) => {
+      if (!wsRef.current || status !== 'connected') return;
+      wsRef.current.send(JSON.stringify({ type: 'confirmation_response', confirmationId, approved }));
+      setAutomationPendingConfirmation(null);
+      // Update the event status
+      setAutomationEvents((prev) =>
+        prev.map((e) =>
+          e.confirmationId === confirmationId
+            ? { ...e, status: approved ? 'executing' as const : 'failed' as const }
+            : e,
+        ),
+      );
+    },
+    [status],
+  );
+
+  const clearAutomationEvents = useCallback(() => {
+    setAutomationEvents([]);
+  }, []);
+
   const retry = useCallback(() => {
     connect();
   }, [connect]);
@@ -674,5 +811,11 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
     openClawConnected,
     telegramNotifications,
     clearTelegramNotifications,
+    // Desktop automation
+    automationEvents,
+    automationPendingConfirmation,
+    sendDesktopAction,
+    sendConfirmationResponse,
+    clearAutomationEvents,
   };
 }

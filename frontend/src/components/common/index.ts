@@ -5,3 +5,5 @@ export * from './status-indicator';
 export * from './search-input';
 export * from './empty-state';
 export * from './loading-spinner';
+export * from './automation-action-card';
+export * from './automation-confirm-dialog';

@@ -7,6 +7,7 @@ import { useFishTTS } from '@/lib/use-fish-tts';
 import { NOVA_VOICE_PROMPT } from '@/lib/constants';
 import { getConversations, getConversation, createConversation } from '@/lib/api';
 import { Header } from '@/components/layout';
+import { AutomationActionCard, AutomationConfirmDialog } from '@/components/common';
 import { toast } from '@/lib/use-toast';
 import type { Conversation, Message } from '@/types';
 
@@ -348,6 +349,27 @@ export function Voice() {
             </div>
           )}
 
+          {/* Automation action cards */}
+          {bridge.automationEvents.length > 0 && (
+            <div className="space-y-1.5 mt-2">
+              {bridge.automationEvents
+                .filter((e) => e.status === 'executing' || e.status === 'confirmation_required' ||
+                  (Date.now() - new Date(e.timestamp).getTime() < 30000))
+                .map((event) => (
+                  <AutomationActionCard
+                    key={event.id}
+                    event={event}
+                    compact
+                    screenshotUrl={
+                      event.action === 'takeScreenshot' && event.status === 'done' && event.result?.result
+                        ? String(event.result.result)
+                        : undefined
+                    }
+                  />
+                ))}
+            </div>
+          )}
+
           {/* JARVIS remembers... collapsible memory context */}
           {bridge.memoryContext && (
             <div className="mt-4 rounded-xl border border-white/[0.06] backdrop-blur-[20px] bg-white/[0.03]">
@@ -450,6 +472,13 @@ export function Voice() {
           </div>
         </div>
       </div>
+
+      {/* Automation Confirmation Dialog */}
+      <AutomationConfirmDialog
+        confirmation={bridge.automationPendingConfirmation}
+        onApprove={(id) => bridge.sendConfirmationResponse(id, true)}
+        onDeny={(id) => bridge.sendConfirmationResponse(id, false)}
+      />
     </>
   );
 }

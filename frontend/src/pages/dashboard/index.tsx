@@ -6,9 +6,9 @@ import {
   FolderKanban, Bot, Activity as ActivityIcon, CheckCircle,
   MessageSquare, Shield, FolderPlus, TrendingUp, TrendingDown,
   User, Info, CheckCircle2, AlertTriangle, XCircle, ArrowRight, Zap, Network, Wallet,
-  Rocket, Loader2, X, Users,
+  Rocket, Loader2, X, Users, Monitor,
 } from 'lucide-react';
-import { GlassPanel, GlassCard, GlassButton, StatusIndicator } from '@/components/common';
+import { GlassPanel, GlassCard, GlassButton, StatusIndicator, AutomationActionCard } from '@/components/common';
 import { Header } from '@/components/layout';
 import { getProjects, getAgents, getAgentsSummary, getRecentActivities, getSystemStatus, getTelegramMessages, getUsageTotals, getUsageByAgent, getKimiBalance } from '@/lib/api';
 import type { TelegramMessage, TokenUsageSummary } from '@/lib/api';
@@ -425,6 +425,31 @@ export function Dashboard() {
                   View Swarm <ArrowRight className="w-3.5 h-3.5" />
                 </GlassButton>
               </div>
+            </motion.div>
+          )}
+
+          {/* Automation Activity */}
+          {bridge.automationEvents.length > 0 && (
+            <motion.div variants={item}>
+              <GlassPanel padding="none">
+                <div className="px-5 py-3 border-b border-white/[0.06] flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Monitor className="w-4 h-4 text-white/50" />
+                    <h2 className="text-sm font-semibold text-white/80">Recent Automation</h2>
+                    <span className="px-1.5 py-0.5 text-[10px] font-medium bg-blue-500/10 text-blue-300/70 border border-blue-500/15 rounded">
+                      {bridge.automationEvents.length}
+                    </span>
+                  </div>
+                  <GlassButton variant="ghost" size="sm" onClick={bridge.clearAutomationEvents}>
+                    <X className="w-3 h-3" /> Clear
+                  </GlassButton>
+                </div>
+                <div className="p-3 space-y-2 max-h-[240px] overflow-y-auto">
+                  {[...bridge.automationEvents].reverse().slice(0, 5).map((event) => (
+                    <AutomationActionCard key={event.id} event={event} compact />
+                  ))}
+                </div>
+              </GlassPanel>
             </motion.div>
           )}
 

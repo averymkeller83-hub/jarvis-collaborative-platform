@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { MessageSquare, Plus, Send, User, ArrowDown, ArrowLeft, SendHorizontal, X, Monitor, Mic, Radio } from 'lucide-react';
-import { GlassButton, LoadingSpinner } from '@/components/common';
+import { GlassButton, LoadingSpinner, AutomationActionCard, AutomationConfirmDialog } from '@/components/common';
 import { Header } from '@/components/layout';
 import {
   getConversations,
@@ -983,6 +983,26 @@ export function Chat() {
                       />
                     )}
                     {isStreaming && !streamingText && <TypingIndicator />}
+                    {/* Automation action cards */}
+                    {bridge.automationEvents.length > 0 && (
+                      <div className="space-y-1.5 mt-2">
+                        {bridge.automationEvents
+                          .filter((e) => e.status === 'executing' || e.status === 'confirmation_required' ||
+                            (Date.now() - new Date(e.timestamp).getTime() < 30000))
+                          .map((event) => (
+                            <AutomationActionCard
+                              key={event.id}
+                              event={event}
+                              compact
+                              screenshotUrl={
+                                event.action === 'takeScreenshot' && event.status === 'done' && event.result?.result
+                                  ? String(event.result.result)
+                                  : undefined
+                              }
+                            />
+                          ))}
+                      </div>
+                    )}
                   </>
                 )}
                 <div ref={messagesEndRef} />
@@ -1039,6 +1059,13 @@ export function Chat() {
           }}
         />
       )}
+
+      {/* Automation Confirmation Dialog */}
+      <AutomationConfirmDialog
+        confirmation={bridge.automationPendingConfirmation}
+        onApprove={(id) => bridge.sendConfirmationResponse(id, true)}
+        onDeny={(id) => bridge.sendConfirmationResponse(id, false)}
+      />
     </div>
   );
 }
