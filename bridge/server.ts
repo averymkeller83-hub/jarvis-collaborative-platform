@@ -10,6 +10,8 @@
 import { ObsidianSync } from './obsidian-sync';
 import { saveExchange, extractAndSaveMemories } from './conversation-memory';
 import { getRelevantMemories } from './memory-retrieval';
+import { getJarvisSystemPrompt } from './jarvis-identity';
+import type { JarvisPromptContext } from './jarvis-identity';
 import {
   getMaestroSessions,
   getMaestroSettings,
@@ -18,6 +20,9 @@ import {
   discoverMaestroWebServer,
   proxyToMaestro,
 } from './maestro-connector';
+import { bus } from './event-bus';
+import { loopGuard } from './loop-guard';
+import { TraceCollector } from './trace-collector';
 
 const PORT = 18790;
 const CLAUDE_BIN = process.env.CLAUDE_BIN || `${process.env.HOME}/.local/bin/claude`;
@@ -29,6 +34,25 @@ const WORKER_API_BASE = 'https://avery-keller.net/api';
 const cleanEnv = { ...process.env };
 delete cleanEnv.CLAUDECODE;
 delete cleanEnv.CLAUDE_CODE_ENTRYPOINT;
+
+// ─── OpenJarvis-inspired components ──────────────────────────────────
+
+/** TraceCollector — subscribes to EventBus, records every interaction step */
+const traceCollector = new TraceCollector({ workerApiBase: WORKER_API_BASE });
+
+/** Wire EventBus → WebSocket: broadcast select events to the frontend */
+bus.on('guard.warning', (e) => {
+  wsSend(JSON.stringify({ type: 'guard_warning', ...e }));
+});
+bus.on('guard.blocked', (e) => {
+  wsSend(JSON.stringify({ type: 'guard_blocked', ...e }));
+});
+bus.on('guard.budget.exceeded', (e) => {
+  wsSend(JSON.stringify({ type: 'guard_budget_exceeded', ...e }));
+});
+bus.on('trace.complete', (e) => {
+  wsSend(JSON.stringify({ type: 'trace_complete', ...e }));
+});
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -60,6 +84,8 @@ interface IncomingMessage {
   message: string;
   authToken?: string;
   systemPrompt?: string;
+  /** Communication channel — determines JARVIS persona adjustments */
+  channel?: 'voice' | 'chat' | 'telegram';
   teamsEnabled?: boolean;
   agentId?: string;
   rufloEnabled?: boolean;
@@ -1330,10 +1356,41 @@ async function getAutoLoginToken(): Promise<string | null> {
   return null;
 }
 
+// ─── JARVIS Channel Context Helpers ──────────────────────────────────
+
+/** Summarize active agent statuses for voice channel context */
+function getActiveAgentSummary(): string | undefined {
+  if (activeProcs.size === 0) return undefined;
+  const entries = Array.from(activeProcs.keys()).map((id) => `- Agent ${id}: active`);
+  return entries.join('\n');
+}
+
+/** Summarize current project context for chat channel */
+function getProjectContextSummary(): string | undefined {
+  const sessions = Array.from(sessionMap.entries());
+  if (sessions.length === 0) return undefined;
+  const entries = sessions.map(([convId, sessionId]) => `- Conversation ${convId} (session: ${sessionId})`);
+  return `Active sessions:\n${entries.join('\n')}`;
+}
+
+/** Summarize recent activity for Telegram channel */
+function getRecentActivitySummary(): string | undefined {
+  const sessions = Array.from(sessionMap.entries());
+  const agents = Array.from(activeProcs.keys());
+  const parts: string[] = [];
+  if (sessions.length > 0) {
+    parts.push(`${sessions.length} active conversation(s)`);
+  }
+  if (agents.length > 0) {
+    parts.push(`${agents.length} running agent process(es)`);
+  }
+  return parts.length > 0 ? `Recent activity: ${parts.join(', ')}` : undefined;
+}
+
 // ─── Handle Chat Message ─────────────────────────────────────────────
 
 async function handleChatMessage(msg: IncomingMessage) {
-  const { conversationId, message, authToken, systemPrompt, teamsEnabled, agentId } = msg;
+  const { conversationId, message, authToken, systemPrompt, channel, teamsEnabled, agentId } = msg;
 
   // Don't allow concurrent messages to same conversation
   if (activeProcs.has(conversationId)) {
@@ -1354,6 +1411,18 @@ async function handleChatMessage(msg: IncomingMessage) {
   // Persist user message to D1
   persistMessage(conversationId, 'user', message, authToken);
 
+  // ── EventBus: signal message received (starts trace) ──
+  bus.emit('chat.message.received', { conversationId, message, agentId, authToken });
+
+  // ── LoopGuard: record new turn ──
+  const turnCheck = loopGuard.recordTurn(conversationId);
+  if (!turnCheck.allowed) {
+    wsSend(JSON.stringify({ type: 'error', message: `LoopGuard: ${turnCheck.reason}` }));
+    bus.emit('agent.error', { conversationId, agentId, error: turnCheck.reason, authToken });
+    loopGuard.cleanup(conversationId);
+    return;
+  }
+
   // Fetch agent memories and build enhanced system prompt
   let memoriesBlock = '';
   if (agentId) {
@@ -1369,20 +1438,44 @@ async function handleChatMessage(msg: IncomingMessage) {
   try {
     const relevantMemories = getRelevantMemories(message, 5);
     if (relevantMemories) {
-      obsidianMemoryBlock = `\n\n<obsidian_memory>\n${relevantMemories}\n</obsidian_memory>`;
+      obsidianMemoryBlock = relevantMemories;
       console.log(`[Memory] Injected Obsidian memory context for ${conversationId}`);
+      bus.emit('memory.context.injected', { conversationId, source: 'obsidian', count: relevantMemories.split('\n').length });
     }
   } catch (err) {
     console.error(`[Memory] Failed to retrieve memories for ${conversationId}:`, err);
   }
 
+  // Build JARVIS identity prompt with channel-specific context
+  const resolvedChannel = channel || 'chat';
+  const combinedMemories = [obsidianMemoryBlock, memoriesBlock].filter(Boolean).join('\n') || undefined;
+  const jarvisContext: JarvisPromptContext = {
+    channel: resolvedChannel,
+    memories: combinedMemories,
+  };
+
+  // Inject channel-appropriate context
+  if (resolvedChannel === 'voice') {
+    jarvisContext.agents = getActiveAgentSummary();
+  } else if (resolvedChannel === 'chat') {
+    jarvisContext.projects = getProjectContextSummary();
+  } else if (resolvedChannel === 'telegram') {
+    jarvisContext.projects = getRecentActivitySummary();
+  }
+
+  const jarvisBasePrompt = getJarvisSystemPrompt(jarvisContext);
+
+  // Layer on any client-provided system prompt override (for custom agents) and vault knowledge
+  const clientOverride = systemPromptMap.get(conversationId) || '';
+  const vaultContext = obsidianSync?.getCachedKnowledge() || '';
+  const enhancedSystemPrompt = jarvisBasePrompt
+    + (clientOverride ? `\n\n## Additional Instructions\n${clientOverride}` : '')
+    + vaultContext
+    + MEMORY_EXTRACTION_INSTRUCTION;
+
   // Build claude args
   const args = [CLAUDE_BIN, '-p', message, '--output-format', 'stream-json', '--verbose'];
 
-  // Add system prompt if available for this conversation (with memories + vault knowledge + extraction instruction)
-  const baseSystemPrompt = systemPromptMap.get(conversationId) || '';
-  const vaultContext = obsidianSync?.getCachedKnowledge() || '';
-  const enhancedSystemPrompt = baseSystemPrompt + memoriesBlock + obsidianMemoryBlock + vaultContext + MEMORY_EXTRACTION_INSTRUCTION;
   if (enhancedSystemPrompt.trim()) {
     args.push('--system-prompt', enhancedSystemPrompt);
   }
@@ -1424,6 +1517,9 @@ async function handleChatMessage(msg: IncomingMessage) {
   }
 
   console.log(`[bridge] Spawning claude for ${conversationId}${existingSessionId ? ` (resume ${existingSessionId.slice(0, 8)}...)` : ' (new session)'}${teamsEnabledMap.get(conversationId) ? ' [teams]' : ''}`);
+
+  // ── EventBus: agent turn start ──
+  bus.emit('agent.turn.start', { conversationId, agentId });
 
   const proc = Bun.spawn(args, {
     stdout: 'pipe',
@@ -1533,6 +1629,24 @@ async function handleChatMessage(msg: IncomingMessage) {
     } catch {}
   }
 
+  // ── EventBus: agent turn end + LoopGuard token check ──
+  if (usageData) {
+    bus.emit('agent.turn.end', {
+      conversationId,
+      agentId,
+      input_tokens: usageData.input_tokens,
+      output_tokens: usageData.output_tokens,
+      cache_read_tokens: usageData.cache_read_tokens,
+    });
+    const tokenCheck = loopGuard.recordTokens(
+      conversationId,
+      usageData.input_tokens + usageData.output_tokens,
+    );
+    if (!tokenCheck.allowed) {
+      console.warn(`[LoopGuard] Token budget exceeded for ${conversationId}: ${tokenCheck.reason}`);
+    }
+  }
+
   // Extract memory tags before signalling completion
   if (fullText) {
     const rawFullText = fullText; // preserve original for Obsidian extraction
@@ -1559,6 +1673,13 @@ async function handleChatMessage(msg: IncomingMessage) {
       } catch (err) {
         console.error('[Memory] Failed to save memories to Obsidian vault:', err);
       }
+      // ── EventBus: memory extracted ──
+      bus.emit('memory.extracted', {
+        conversationId,
+        agentId,
+        keys: extracted.map(m => m.key),
+        count: extracted.length,
+      });
       // Log memory save activity
       logActivity({
         activity_type: 'agent',
@@ -1638,6 +1759,7 @@ async function handleChatMessage(msg: IncomingMessage) {
     if (exitCode !== 0 || (!fullText && stderrText.trim())) {
       // Process errored — update agent status to "error"
       const errorMsg = stderrText.trim().slice(0, 200) || `Claude process exited with code ${exitCode}`;
+      bus.emit('agent.error', { conversationId, agentId, error: errorMsg, authToken });
       await updateAgentStatus(agentId, 'error', { current_task: errorMsg }, authToken);
       logActivity({
         activity_type: 'agent',
@@ -1651,7 +1773,13 @@ async function handleChatMessage(msg: IncomingMessage) {
       }, authToken);
       console.log(`[AgentStatus] Agent ${agentId} marked as error: ${errorMsg.slice(0, 80)}`);
     } else {
-      // Process completed successfully — update agent status to "complete"
+      // Process completed successfully — emit completion event (triggers trace finalization)
+      bus.emit('chat.response.complete', {
+        conversationId, agentId,
+        responseLength: fullText.length,
+        sessionId: sessionMap.get(conversationId),
+        authToken,
+      });
       await updateAgentStatus(agentId, 'complete', {}, authToken);
       await sendAgentHeartbeat(agentId, { status: 'complete' }, authToken);
       logActivity({
@@ -1666,7 +1794,18 @@ async function handleChatMessage(msg: IncomingMessage) {
       }, authToken);
       console.log(`[AgentStatus] Agent ${agentId} marked as complete`);
     }
+  } else {
+    // No agentId — still emit completion for trace
+    bus.emit('chat.response.complete', {
+      conversationId,
+      responseLength: fullText.length,
+      sessionId: sessionMap.get(conversationId),
+      authToken,
+    });
   }
+
+  // ── LoopGuard: cleanup conversation state ──
+  loopGuard.cleanup(conversationId);
 
   activeProcs.delete(conversationId);
   console.log(`[bridge] Response complete for ${conversationId} (${fullText.length} chars)`);
