@@ -16,6 +16,10 @@ import { telegramRoutes } from './routes/telegram';
 import { researchRoutes } from './routes/research';
 import { notificationRoutes } from './routes/notifications';
 import { ttsRoutes } from './routes/tts';
+import { usageRoutes } from './routes/usage';
+import { kimiRoutes } from './routes/kimi';
+import { swarmRoutes } from './routes/swarm';
+import { traceRoutes } from './routes/traces';
 import { authMiddleware } from './middleware/auth';
 
 export type Env = {
@@ -69,5 +73,9 @@ app.route('/api/telegram', telegramRoutes);
 app.route('/api/research', researchRoutes);
 app.route('/api/notifications', notificationRoutes);
 app.route('/api/tts', ttsRoutes);
+app.route('/api/usage', usageRoutes);
+app.route('/api/kimi', kimiRoutes);
+app.route('/api/swarm', swarmRoutes);
+app.route('/api/traces', traceRoutes);
 
 export default app;

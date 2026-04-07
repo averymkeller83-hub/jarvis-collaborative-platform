@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { motion } from 'framer-motion';
 import { Lock, Eye, EyeOff } from 'lucide-react';
 import { login } from '@/lib/api';
 
@@ -36,12 +35,7 @@ export function Login() {
         <div className="absolute bottom-1/4 left-1/3 w-[400px] h-[400px] bg-purple-500/[0.04] rounded-full blur-[100px]" />
       </div>
 
-      <motion.div
-        initial={{ opacity: 0, y: 20, scale: 0.98 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.5, ease: [0.25, 0.46, 0.45, 0.94] }}
-        className="relative w-full max-w-sm"
-      >
+      <div className="relative w-full max-w-sm animate-fade-in">
         <div className="backdrop-blur-[20px] bg-white/[0.06] border border-white/[0.1] rounded-2xl p-8 shadow-2xl">
           {/* Logo */}
           <div className="flex flex-col items-center mb-8">
@@ -75,14 +69,9 @@ export function Login() {
 
             {/* Error */}
             {error && (
-              <motion.p
-                initial={{ opacity: 0, x: -10 }}
-                animate={{ opacity: 1, x: [0, -4, 4, -4, 4, 0] }}
-                transition={{ x: { duration: 0.4 } }}
-                className="text-sm text-red-400 text-center"
-              >
+              <p className="text-sm text-red-400 text-center animate-fade-in">
                 {error}
-              </motion.p>
+              </p>
             )}
 
             <button
@@ -99,7 +88,7 @@ export function Login() {
             </button>
           </form>
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 }

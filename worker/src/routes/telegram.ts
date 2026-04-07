@@ -16,7 +16,8 @@ telegramRoutes.post('/stream', (c) => {
 });
 
 telegramRoutes.get('/messages', (c) => {
-  return c.json({ error: 'Telegram bot polling moved to OpenClaw gateway' }, 410);
+  // Return empty array so dashboard/chat degrade gracefully
+  return c.json([]);
 });
 
 telegramRoutes.post('/poll-reply', (c) => {

@@ -1,19 +1,47 @@
 {
   "mcpServers": {
-    "ruflo": {
-      "command": "/Users/averykeller/.npm-global/bin/ruflo",
-      "args": [
-        "mcp",
-        "start"
-      ],
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/averykeller"]
+    },
+    "terminal": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/terminal/index.mjs"],
       "env": {
-        "CLAUDE_FLOW_MODE": "v3",
-        "CLAUDE_FLOW_HOOKS_ENABLED": "true",
-        "CLAUDE_FLOW_TOPOLOGY": "hierarchical-mesh",
-        "CLAUDE_FLOW_MAX_AGENTS": "15",
-        "CLAUDE_FLOW_MEMORY_BACKEND": "hybrid"
-      },
-      "autoStart": false
+        "TERMINAL_MCP_CWD": "/Users/averykeller",
+        "TERMINAL_MCP_TIMEOUT": "30000"
+      }
+    },
+    "screen-vision": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/screen-vision/index.mjs"]
+    },
+    "apple-calendar": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/apple-calendar/index.mjs"]
+    },
+    "apple-reminders": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/apple-reminders/index.mjs"]
+    },
+    "apple-notes": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/apple-notes/index.mjs"]
+    },
+    "apple-mail": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/apple-mail/index.mjs"]
+    },
+    "chrome-automation": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/chrome-automation/index.mjs"],
+      "env": {
+        "CHROME_DEBUG_URL": "http://127.0.0.1:9222"
+      }
+    },
+    "claude-code-spawner": {
+      "command": "node",
+      "args": ["/Users/averykeller/Documents/openclaw-sandbox/mcp-servers/claude-code-spawner/index.mjs"]
     }
   }
 }

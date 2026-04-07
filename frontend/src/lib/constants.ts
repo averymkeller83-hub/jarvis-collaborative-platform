@@ -10,8 +10,11 @@ export const ROUTES = {
   ACTIVITY: '/activity',
   COMMANDS: '/commands',
   RESEARCH: '/research',
+  SWARM: '/swarm',
   SETTINGS: '/settings',
   VOICE: '/voice',
+  KIMI: '/kimi',
+  MAESTRO: '/maestro',
 } as const;
 
 export const AGENT_STATUS = {

@@ -19,12 +19,11 @@ export function GlassPanel({
   padding = 'md',
   radius = 'lg',
   border = true,
-  highlight = false,
 }: GlassPanelProps) {
   const variants = {
-    default: 'backdrop-blur-[20px] saturate-[180%] bg-white/[0.08]',
-    deep: 'backdrop-blur-[40px] saturate-[150%] bg-black/40',
-    subtle: 'backdrop-blur-[10px] saturate-[120%] bg-white/[0.04]',
+    default: 'bg-white/[0.04]',
+    deep: 'bg-[#111113]/90 backdrop-blur-[16px]',
+    subtle: 'bg-white/[0.02]',
   };
 
   const paddings = {
@@ -38,8 +37,8 @@ export function GlassPanel({
     none: '',
     sm: 'rounded-lg',
     md: 'rounded-xl',
-    lg: 'rounded-2xl',
-    xl: 'rounded-3xl',
+    lg: 'rounded-xl',
+    xl: 'rounded-2xl',
   };
 
   return (
@@ -48,8 +47,7 @@ export function GlassPanel({
         variants[variant],
         paddings[padding],
         radii[radius],
-        border && 'border border-white/[0.12]',
-        highlight && 'before:absolute before:inset-0 before:rounded-inherit before:p-[1px] before:bg-gradient-to-b before:from-white/[0.15] before:to-transparent before:pointer-events-none',
+        border && 'border border-white/[0.08]',
         className
       )}
     >

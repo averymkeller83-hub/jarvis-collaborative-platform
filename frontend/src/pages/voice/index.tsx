@@ -311,9 +311,11 @@ export function Voice() {
               </div>
               <h2 className="text-lg font-medium text-white/80 mb-2">Nova Voice</h2>
               <p className="text-sm text-white/40 max-w-sm">
-                {speech.speechSupported
-                  ? 'Tap the mic to talk, or enable hands-free for continuous conversation.'
-                  : 'Your browser doesn\'t support speech recognition. Use the text input below.'}
+                {!isConnected
+                  ? 'Voice requires the local Claude bridge running on your machine. Start the bridge to enable voice interaction.'
+                  : speech.speechSupported
+                    ? 'Tap the mic to talk, or enable hands-free for continuous conversation.'
+                    : 'Your browser doesn\'t support speech recognition. Use the text input below.'}
               </p>
             </div>
           )}

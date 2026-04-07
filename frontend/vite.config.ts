@@ -28,6 +28,10 @@ export default defineConfig({
         target: 'http://localhost:8787',
         changeOrigin: true,
       },
+      '/maestro': {
+        target: 'http://localhost:18790',
+        changeOrigin: true,
+      },
     },
   },
   build: {

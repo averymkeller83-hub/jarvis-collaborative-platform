@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JARVIS Mobile Dashboard</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0a0a0a;
+            color: #ffffff;
+            padding: 20px;
+            min-height: 100vh;
+        }
+
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        .header h1 {
+            color: #00d4ff;
+            font-size: 24px;
+            margin-bottom: 5px;
+        }
+
+        .header p {
+            color: #888;
+            font-size: 14px;
+        }
+
+        .card {
+            background: #1a1a1a;
+            border: 1px solid #333;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 20px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+        }
+
+        .card h3 {
+            color: #00d4ff;
+            margin-bottom: 15px;
+            font-size: 18px;
+        }
+
+        .quick-add {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+
+        .quick-add input {
+            flex: 1;
+            background: #2a2a2a;
+            border: 1px solid #444;
+            color: white;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 16px;
+        }
+
+        .quick-add button {
+            background: #00d4ff;
+            color: #000;
+            border: none;
+            padding: 12px 20px;
+            border-radius: 8px;
+            font-weight: bold;
+            cursor: pointer;
+            font-size: 16px;
+        }
+
+        .quick-add button:active {
+            background: #00a8cc;
+        }
+
+        .list-item {
+            background: #2a2a2a;
+            border-radius: 8px;
+            padding: 12px;
+            margin-bottom: 10px;
+            display: flex;
+            justify-content: between;
+            align-items: center;
+        }
+
+        .list-item span {
+            flex: 1;
+        }
+
+        .list-item .delete {
+            background: #ff4444;
+            color: white;
+            border: none;
+            padding: 6px 12px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 12px;
+        }
+
+        .stats {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+
+        .stat {
+            background: #2a2a2a;
+            padding: 15px;
+            border-radius: 8px;
+            text-align: center;
+        }
+
+        .stat .number {
+            color: #00d4ff;
+            font-size: 24px;
+            font-weight: bold;
+        }
+
+        .stat .label {
+            color: #888;
+            font-size: 12px;
+        }
+
+        .expense-form {
+            display: grid;
+            grid-template-columns: 1fr auto auto;
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+
+        .expense-form input, .expense-form select {
+            background: #2a2a2a;
+            border: 1px solid #444;
+            color: white;
+            padding: 10px;
+            border-radius: 6px;
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>JARVIS Mobile</h1>
+        <p>Quick Dashboard</p>
+    </div>
+
+    <div class="card">
+        <h3>Quick Tasks</h3>
+        <div class="quick-add">
+            <input type="text" id="taskInput" placeholder="Add a task..." maxlength="100">
+            <button onclick="addTask()">Add</button>
+        </div>
+        <div id="taskList"></div>
+    </div>
+
+    <div class="card">
+        <h3>Today's Spending</h3>
+        <div class="stats">
+            <div class="stat">
+                <div class="number" id="totalSpent">$0</div>
+                <div class="label">Total</div>
+            </div>
+            <div class="stat">
+                <div class="number" id="expenseCount">0</div>
+                <div class="label">Items</div>
+            </div>
+        </div>
+        <div class="expense-form">
+            <input type="number" id="expenseAmount" placeholder="$0.00" step="0.01" min="0">
+            <select id="expenseCategory">
+                <option value="food">Food</option>
+                <option value="gas">Gas</option>
+                <option value="work">Work</option>
+                <option value="other">Other</option>
+            </select>
+            <button onclick="addExpense()">Add</button>
+        </div>
+        <div id="expenseList"></div>
+    </div>
+
+    <div class="card">
+        <h3>System Status</h3>
+        <div class="list-item">
+            <span>🟢 JARVIS Bot</span>
+            <span style="color: #00d4ff; font-size: 12px;">ONLINE</span>
+        </div>
+        <div class="list-item">
+            <span>🟢 Agents</span>
+            <span style="color: #00d4ff; font-size: 12px;">READY</span>
+        </div>
+        <div class="list-item">
+            <span>🟢 Memory</span>
+            <span style="color: #00d4ff; font-size: 12px;">SYNCED</span>
+        </div>
+    </div>
+
+    <script>
+        // Load data from localStorage
+        let tasks = JSON.parse(localStorage.getItem('jarvis_tasks') || '[]');
+        let expenses = JSON.parse(localStorage.getItem('jarvis_expenses') || '[]');
+
+        function saveData() {
+            localStorage.setItem('jarvis_tasks', JSON.stringify(tasks));
+            localStorage.setItem('jarvis_expenses', JSON.stringify(expenses));
+        }
+
+        function addTask() {
+            const input = document.getElementById('taskInput');
+            const text = input.value.trim();
+            if (text) {
+                tasks.push({
+                    id: Date.now(),
+                    text: text,
+                    time: new Date().toLocaleTimeString()
+                });
+                input.value = '';
+                renderTasks();
+                saveData();
+            }
+        }
+
+        function deleteTask(id) {
+            tasks = tasks.filter(task => task.id !== id);
+            renderTasks();
+            saveData();
+        }
+
+        function renderTasks() {
+            const list = document.getElementById('taskList');
+            list.innerHTML = tasks.map(task => `
+                <div class="list-item">
+                    <span>${task.text} <small style="color: #888;">${task.time}</small></span>
+                    <button class="delete" onclick="deleteTask(${task.id})">×</button>
+                </div>
+            `).join('');
+        }
+
+        function addExpense() {
+            const amount = parseFloat(document.getElementById('expenseAmount').value);
+            const category = document.getElementById('expenseCategory').value;
+
+            if (amount && amount > 0) {
+                expenses.push({
+                    id: Date.now(),
+                    amount: amount,
+                    category: category,
+                    time: new Date().toLocaleTimeString()
+                });
+                document.getElementById('expenseAmount').value = '';
+                renderExpenses();
+                saveData();
+            }
+        }
+
+        function deleteExpense(id) {
+            expenses = expenses.filter(expense => expense.id !== id);
+            renderExpenses();
+            saveData();
+        }
+
+        function renderExpenses() {
+            const list = document.getElementById('expenseList');
+            const total = expenses.reduce((sum, exp) => sum + exp.amount, 0);
+
+            document.getElementById('totalSpent').textContent = `$${total.toFixed(2)}`;
+            document.getElementById('expenseCount').textContent = expenses.length;
+
+            list.innerHTML = expenses.map(expense => `
+                <div class="list-item">
+                    <span>$${expense.amount.toFixed(2)} - ${expense.category} <small style="color: #888;">${expense.time}</small></span>
+                    <button class="delete" onclick="deleteExpense(${expense.id})">×</button>
+                </div>
+            `).join('');
+        }
+
+        // Enter key support
+        document.getElementById('taskInput').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') addTask();
+        });
+
+        document.getElementById('expenseAmount').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') addExpense();
+        });
+
+        // Initial render
+        renderTasks();
+        renderExpenses();
+    </script>
+</body>
+</html>

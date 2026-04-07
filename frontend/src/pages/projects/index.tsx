@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { FolderKanban, Plus, MoreHorizontal, X, Users } from 'lucide-react';
+import { FolderKanban, Plus, Trash2, X, Users, Network, Loader2, Archive } from 'lucide-react';
 import { GlassCard, GlassButton, SearchInput, EmptyState, StatusIndicator } from '@/components/common';
 import { Header } from '@/components/layout';
-import { getProjects, createProject } from '@/lib/api';
+import { getProjects, createProject, deleteProject, updateProject } from '@/lib/api';
+import { useClaudeBridge } from '@/lib/use-claude-bridge';
 import { formatRelativeTime } from '@/lib/utils';
 import type { Project } from '@/types';
 
@@ -47,7 +48,6 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
         </div>
 
         <div className="px-6 py-4 space-y-4">
-          {/* Name */}
           <div>
             <label className="block text-sm font-medium text-white/70 mb-1.5">Name</label>
             <input
@@ -60,7 +60,6 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
             />
           </div>
 
-          {/* Path */}
           <div>
             <label className="block text-sm font-medium text-white/70 mb-1.5">Path</label>
             <input
@@ -72,7 +71,6 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
             />
           </div>
 
-          {/* Description */}
           <div>
             <label className="block text-sm font-medium text-white/70 mb-1.5">Description <span className="text-white/30">(optional)</span></label>
             <textarea
@@ -84,7 +82,6 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
             />
           </div>
 
-          {/* Agent Teams Toggle */}
           <div className="flex items-center justify-between p-3 bg-white/[0.04] border border-white/[0.08] rounded-xl">
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 rounded-lg bg-purple-500/20 flex items-center justify-center">
@@ -126,7 +123,14 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
 
 // ─── Project Card ───────────────────────────────────────────────────
 
-function ProjectCard({ project, onClick }: { project: Project; onClick: () => void }) {
+function ProjectCard({ project, onClick, onDelete, onArchive }: {
+  project: Project;
+  onClick: () => void;
+  onDelete: () => void;
+  onArchive: () => void;
+}) {
+  const [showActions, setShowActions] = useState(false);
+
   return (
     <GlassCard
       hover
@@ -144,9 +148,35 @@ function ProjectCard({ project, onClick }: { project: Project; onClick: () => vo
               <p className="text-sm text-white/50">{project.path}</p>
             </div>
           </div>
-          <button onClick={(e) => e.stopPropagation()} className="p-1.5 text-white/40 hover:text-white hover:bg-white/[0.08] rounded-lg transition-all">
-            <MoreHorizontal className="w-4 h-4" />
-          </button>
+          <div className="relative">
+            <button
+              onClick={(e) => { e.stopPropagation(); setShowActions(!showActions); }}
+              className="p-1.5 text-white/40 hover:text-white hover:bg-white/[0.08] rounded-lg transition-all"
+            >
+              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 16 16">
+                <circle cx="8" cy="3" r="1.5" /><circle cx="8" cy="8" r="1.5" /><circle cx="8" cy="13" r="1.5" />
+              </svg>
+            </button>
+            {showActions && (
+              <div
+                className="absolute right-0 top-8 w-36 bg-[#1a1a2e] border border-white/[0.12] rounded-lg shadow-2xl z-20 py-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  onClick={() => { onArchive(); setShowActions(false); }}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-white/70 hover:bg-white/[0.08] transition-colors"
+                >
+                  <Archive className="w-3.5 h-3.5" /> Archive
+                </button>
+                <button
+                  onClick={() => { onDelete(); setShowActions(false); }}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-red-400 hover:bg-red-500/10 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Delete
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       }
       footer={
@@ -177,14 +207,19 @@ function ProjectCard({ project, onClick }: { project: Project; onClick: () => vo
 export function Projects() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const bridge = useClaudeBridge();
   const [searchQuery, setSearchQuery] = useState('');
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  const [launchingSwarms, setLaunchingSwarms] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
   const { data: projects = [], isLoading } = useQuery({
     queryKey: ['projects'],
     queryFn: getProjects,
     refetchInterval: 5000,
   });
+
+  const activeProjects = projects.filter(p => p.status === 'active');
 
   const filteredProjects = projects.filter(p =>
     p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -193,6 +228,47 @@ export function Projects() {
 
   const handleProjectCreated = () => {
     queryClient.invalidateQueries({ queryKey: ['projects'] });
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await deleteProject(id);
+      queryClient.invalidateQueries({ queryKey: ['projects'] });
+    } catch (err) {
+      console.error('Delete project error:', err);
+    }
+    setConfirmDelete(null);
+  };
+
+  const handleArchive = async (id: string) => {
+    try {
+      await updateProject(id, { status: 'complete' } as any);
+      queryClient.invalidateQueries({ queryKey: ['projects'] });
+    } catch (err) {
+      console.error('Archive project error:', err);
+    }
+  };
+
+  const handleCleanup = async () => {
+    // Archive completed/stale projects (no activity in 14+ days)
+    const twoWeeksAgo = new Date(Date.now() - 14 * 86400000).toISOString();
+    const stale = projects.filter(p =>
+      p.status === 'active' && p.last_activity < twoWeeksAgo && p.agent_count === 0
+    );
+    for (const p of stale) {
+      await updateProject(p.id, { status: 'complete' } as any);
+    }
+    queryClient.invalidateQueries({ queryKey: ['projects'] });
+  };
+
+  const handleLaunchAllSwarms = () => {
+    if (!bridge.isAvailable || launchingSwarms) return;
+    setLaunchingSwarms(true);
+    bridge.sendSwarmCommand('swarm.init.all', {
+      projects: activeProjects.map(p => ({ id: p.id, name: p.name, description: p.description?.slice(0, 200) })),
+    });
+    // Reset after a timeout since we don't get per-project done events
+    setTimeout(() => setLaunchingSwarms(false), 30000);
   };
 
   return (
@@ -207,10 +283,30 @@ export function Projects() {
               <h1 className="text-2xl font-bold text-white">Projects</h1>
               <p className="text-white/50">Manage your agent projects</p>
             </div>
-            <GlassButton variant="primary" onClick={() => setShowNewProjectModal(true)}>
-              <Plus className="w-4 h-4" />
-              New Project
-            </GlassButton>
+            <div className="flex items-center gap-2">
+              {bridge.isAvailable && activeProjects.length > 0 && (
+                <GlassButton
+                  variant="ghost"
+                  onClick={handleLaunchAllSwarms}
+                  disabled={launchingSwarms}
+                >
+                  {launchingSwarms ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Network className="w-4 h-4" />
+                  )}
+                  {launchingSwarms ? 'Launching...' : 'Launch All Swarms'}
+                </GlassButton>
+              )}
+              <GlassButton variant="ghost" onClick={handleCleanup}>
+                <Archive className="w-4 h-4" />
+                Clean Up
+              </GlassButton>
+              <GlassButton variant="primary" onClick={() => setShowNewProjectModal(true)}>
+                <Plus className="w-4 h-4" />
+                New Project
+              </GlassButton>
+            </div>
           </div>
 
           {/* Search */}
@@ -245,7 +341,13 @@ export function Projects() {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredProjects.map((project) => (
-                <ProjectCard key={project.id} project={project} onClick={() => navigate(`/projects/${project.id}`)} />
+                <ProjectCard
+                  key={project.id}
+                  project={project}
+                  onClick={() => navigate(`/projects/${project.id}`)}
+                  onDelete={() => setConfirmDelete(project.id)}
+                  onArchive={() => handleArchive(project.id)}
+                />
               ))}
             </div>
           )}
@@ -255,6 +357,22 @@ export function Projects() {
       {/* New Project Modal */}
       {showNewProjectModal && (
         <NewProjectModal onClose={() => setShowNewProjectModal(false)} onCreated={handleProjectCreated} />
+      )}
+
+      {/* Delete Confirmation */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => setConfirmDelete(null)}>
+          <div className="bg-[#1a1a2e] border border-white/[0.12] rounded-2xl w-full max-w-sm mx-4 shadow-2xl p-6" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-lg font-semibold text-white mb-2">Delete Project?</h3>
+            <p className="text-sm text-white/50 mb-4">This will permanently delete the project and all associated data. This cannot be undone.</p>
+            <div className="flex justify-end gap-2">
+              <GlassButton variant="ghost" onClick={() => setConfirmDelete(null)}>Cancel</GlassButton>
+              <GlassButton variant="destructive" onClick={() => handleDelete(confirmDelete)}>
+                <Trash2 className="w-4 h-4" /> Delete
+              </GlassButton>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

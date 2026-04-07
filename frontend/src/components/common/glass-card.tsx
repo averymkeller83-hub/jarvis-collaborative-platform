@@ -24,9 +24,9 @@ export function GlassCard({
     <div
       onClick={onClick}
       className={cn(
-        'relative flex flex-col bg-white/[0.06] border border-white/[0.1] rounded-2xl overflow-hidden transition-all duration-250',
-        hover && 'hover:-translate-y-1 hover:shadow-xl hover:bg-white/[0.08]',
-        clickable && 'cursor-pointer active:scale-[0.98]',
+        'relative flex flex-col bg-white/[0.04] border border-white/[0.08] rounded-xl overflow-hidden transition-colors duration-150',
+        hover && 'hover:bg-white/[0.07] hover:border-white/[0.12]',
+        clickable && 'cursor-pointer',
         className
       )}
     >

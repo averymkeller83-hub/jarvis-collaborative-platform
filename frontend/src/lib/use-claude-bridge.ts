@@ -250,6 +250,12 @@ export function useClaudeBridge(): UseClaudeBridgeReturn {
   }, []);
 
   const connect = useCallback(() => {
+    // Bridge only works locally — skip connection in production
+    if (!import.meta.env.DEV && CLAUDE_BRIDGE_WS_URL.includes('127.0.0.1')) {
+      setStatus('disconnected');
+      return;
+    }
+
     cleanup();
     setStatus('connecting');
     setError(null);

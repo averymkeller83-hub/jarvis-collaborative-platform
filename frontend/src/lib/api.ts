@@ -1,10 +1,13 @@
 // REST API wrapper — replaces Tauri invoke() calls
 import type { Project, Agent, Conversation, Message, Activity, PendingApproval, SystemStatus, Task, TaskStep, Memory, ResearchSession, Notification } from '@/types';
 
-const API_BASE = '/api';
+const API_BASE = import.meta.env.DEV ? '/api' : 'https://jarvis-api.averymkeller83.workers.dev/api';
 
-// In-memory only — token is cleared on every page refresh
-let _token: string | null = null;
+const TOKEN_KEY = 'jarvis_token';
+
+let _token: string | null = (() => {
+  try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
+})();
 
 export function getToken(): string | null {
   return _token;
@@ -12,10 +15,12 @@ export function getToken(): string | null {
 
 export function setToken(token: string): void {
   _token = token;
+  try { localStorage.setItem(TOKEN_KEY, token); } catch {}
 }
 
 export function clearToken(): void {
   _token = null;
+  try { localStorage.removeItem(TOKEN_KEY); } catch {}
 }
 
 function authHeaders(): Record<string, string> {
@@ -535,4 +540,98 @@ export async function getAgentUsage(agentId: string, days?: number): Promise<Tok
 export async function getUsageTotals(days?: number): Promise<UsageTotals> {
   const qs = days ? `?days=${days}` : '';
   return request(`/usage${qs}`);
+}
+
+// ─── Maestro (via tunnel at maestro.avery-keller.net or local proxy) ─
+
+const MAESTRO_BASE = import.meta.env.DEV ? '/maestro' : 'https://maestro.avery-keller.net';
+
+async function maestroRequest<T>(path: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(`${MAESTRO_BASE}${path}`, options);
+  if (!res.ok) throw new Error(`Maestro request failed: ${res.status}`);
+  return res.json();
+}
+
+export interface MaestroStatus {
+  running: boolean;
+  webServerUrl: string | null;
+  sessionCount: number;
+  settings: MaestroSettings | null;
+}
+
+export interface MaestroSettings {
+  activeThemeId: string;
+  webAuthEnabled: boolean;
+  persistentWebLink: boolean;
+  defaultShell: string;
+  llmProvider: string;
+  llmModel: string;
+}
+
+export interface MaestroSession {
+  id: string;
+  name: string;
+  toolType: string;
+  state: string;
+  inputMode: string;
+  cwd: string;
+  groupId: string | null;
+  groupName: string | null;
+  groupEmoji: string | null;
+  usageStats: Record<string, unknown> | null;
+  activeTabId: string | null;
+  aiTabs: MaestroTab[];
+  bookmarked: boolean;
+  parentSessionId: string | null;
+  worktreeBranch: string | null;
+}
+
+export interface MaestroTab {
+  id: string;
+  name: string | null;
+  starred: boolean;
+  state: string;
+  usageStats: Record<string, unknown> | null;
+  createdAt?: number;
+}
+
+export interface MaestroStats {
+  queryEvents: { total: number; totalDuration: number };
+  byAgentType: Array<{ agentType: string; count: number; duration: number }>;
+  autoRun: { total: number; completed: number; totalTasks: number };
+  sessionLifecycle: { total: number; avgDuration: number };
+}
+
+export async function getMaestroStatus(): Promise<MaestroStatus> {
+  return maestroRequest('/status');
+}
+
+export async function getMaestroSessions(): Promise<{ sessions: MaestroSession[]; count: number }> {
+  return maestroRequest('/sessions');
+}
+
+export async function getMaestroSettings(): Promise<MaestroSettings> {
+  return maestroRequest('/settings');
+}
+
+export async function getMaestroStats(): Promise<MaestroStats> {
+  return maestroRequest('/stats');
+}
+
+export async function getMaestroSessionDetail(sessionId: string): Promise<any> {
+  return maestroRequest(`/session/${encodeURIComponent(sessionId)}`);
+}
+
+export async function sendMaestroCommand(sessionId: string, command: string): Promise<any> {
+  return maestroRequest(`/session/${encodeURIComponent(sessionId)}/send`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command }),
+  });
+}
+
+export async function interruptMaestroSession(sessionId: string): Promise<any> {
+  return maestroRequest(`/session/${encodeURIComponent(sessionId)}/interrupt`, {
+    method: 'POST',
+  });
 }

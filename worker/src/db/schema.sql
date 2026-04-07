@@ -92,6 +92,17 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
   metadata TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS token_usage (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  conversation_id TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+  timestamp TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_agents_project_id ON agents(project_id);
 CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
 CREATE INDEX IF NOT EXISTS idx_conversations_agent_id ON conversations(agent_id);
@@ -99,3 +110,28 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages(conversation
 CREATE INDEX IF NOT EXISTS idx_activities_timestamp ON activities(timestamp);
 CREATE INDEX IF NOT EXISTS idx_activities_project_id ON activities(project_id);
 CREATE INDEX IF NOT EXISTS idx_pending_approvals_status ON pending_approvals(status);
+CREATE INDEX IF NOT EXISTS idx_token_usage_agent_id ON token_usage(agent_id);
+CREATE INDEX IF NOT EXISTS idx_token_usage_conversation_id ON token_usage(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_token_usage_timestamp ON token_usage(timestamp);
+
+CREATE TABLE IF NOT EXISTS swarm_sessions (
+  id TEXT PRIMARY KEY,
+  topology TEXT NOT NULL,
+  max_agents INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  started_at TEXT NOT NULL,
+  stopped_at TEXT,
+  agent_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_sessions_started_at ON swarm_sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_swarm_sessions_status ON swarm_sessions(status);
+
+CREATE TABLE IF NOT EXISTS kimi_usage (
+  id TEXT PRIMARY KEY,
+  model TEXT NOT NULL DEFAULT 'kimi-k2.5',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  conversation_id TEXT,
+  timestamp TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kimi_usage_timestamp ON kimi_usage(timestamp);
